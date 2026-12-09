@@ -67,7 +67,7 @@ int main() {
          transition.level == 5);
   transition = extent::adapt_level(5, 2);
   assert(transition.adaptation == extent::Adaptation::demoted &&
-         transition.level == 3);
+         transition.level == 4);
 
   extent::Cache cache{8};
   const RemotePtr base{1, 0x4000, 0};
@@ -86,7 +86,7 @@ int main() {
     assert(cache.lookup(handle) == level(33));
     assert(cache.learn(handle, required, kCapacity) ==
            extent::Adaptation::demoted);
-    assert(cache.lookup(handle) == level(9) + 1);
+    assert(cache.lookup(handle) == level(33) - 1);
     cache.invalidate(handle);
     assert(cache.lookup(handle) == extent::kUnknownLevel);
   }
@@ -126,7 +126,7 @@ int main() {
 
   set_degree(record, 9, 17);
   read_cache.learn(dynamic, 16 + 9 * sizeof(u64), kCapacity);
-  assert(read_cache.lookup(dynamic) == level(9) + 1);
+  assert(read_cache.lookup(dynamic) == level(80) - 1);
   set_degree(record, 9, 18);
   assert(validation::classify_snapshot(
            record.data(), kRecordBytes, 96, kCapacity, 17) ==

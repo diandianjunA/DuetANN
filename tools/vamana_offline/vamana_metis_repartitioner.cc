@@ -9,8 +9,8 @@ int main(int argc, char **argv) {
   namespace po = boost::program_options;
   tools::vamana_offline::MetisRepartitionOptions options;
   po::options_description description{
-      "Repartition a complete schema-16 index (balanced/bfs/kmeans input) into "
-      "a fresh METIS or kmeans placement"};
+      "Repartition a complete schema-16 index into a fresh METIS or kmeans "
+      "placement with an optional target shard count"};
   description.add_options()("help,h", "Show help")(
       "input-prefix", po::value<filepath_t>(&options.input_prefix)->required(),
       "Existing complete schema-16 index prefix")(
@@ -19,7 +19,10 @@ int main(int argc, char **argv) {
       "New repartitioned index prefix (in-place conversion is forbidden)")(
       "input-strategy",
       po::value<str>(&options.input_strategy)->default_value("balanced"),
-      "Source partition_strategy: balanced, bfs, or kmeans")(
+      "Source partition_strategy: balanced, bfs, kmeans, or metis")(
+      "memory-nodes",
+      po::value<u32>(&options.num_memory_nodes)->default_value(0),
+      "Target shard count; 0 preserves the source shard count")(
       "output-strategy",
       po::value<str>(&options.output_strategy)->default_value("metis"),
       "Target partition strategy: metis or kmeans")(

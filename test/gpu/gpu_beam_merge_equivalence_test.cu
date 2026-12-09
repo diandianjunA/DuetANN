@@ -172,16 +172,16 @@ void run_case(
     }
     // The register top-k reduction supports beam_capacity <=
     // kPersistentMaxBeam (the production traversal beam ceiling); wider
-    // stable-run beams exist only in the 256-thread wide build.
+    // co-rank beams exist only in the 256-thread wide build.
     if (policy == BeamMergePolicy::stable_run &&
         threads == kApproximateSortThreadsCompact &&
         beam_capacity > gpu_search::kPersistentMaxBeam) {
       continue;
     }
     const std::string policy_name =
-      policy == BeamMergePolicy::legacy ? "legacy" : "stable-run";
+      policy == BeamMergePolicy::legacy ? "legacy" : "co-rank";
     const std::string label = case_name + "," + policy_name;
-    // The stable-run reduction is a collective over shared scratch: run it
+    // The co-rank reduction is a collective over shared scratch: run it
     // twice on identical inputs so a synchronization or ordering defect shows
     // up as a nondeterministic Beam even when one run happens to match the
     // CPU reference.
@@ -234,7 +234,7 @@ void run_case(
           (cycle_breakdown[0].sort == 0 ||
            cycle_breakdown[0].materialize == 0)) {
         throw std::runtime_error(
-          label + ": stable-run cycle breakdown was not populated");
+          label + ": co-rank cycle breakdown was not populated");
       }
       if (repetition == 0) {
         first_handles = output_handles;
@@ -244,7 +244,7 @@ void run_case(
                  output_distances != first_distances ||
                  output_expanded != first_expanded) {
         throw std::runtime_error(
-          label + ": stable-run merge is not deterministic across runs");
+          label + ": co-rank merge is not deterministic across runs");
       }
     }
   }
@@ -358,7 +358,7 @@ void run_matrix(u32 threads, u32 capacity) {
            handles, distances, expanded,
            boundary_candidates, boundary_distances);
 
-  // The 128-thread stable-run path folds candidates [0, 1024) first and
+  // The 128-thread co-rank path folds candidates [0, 1024) first and
   // candidates [1024, ...) second.  Force both sides of that continuation
   // boundary into the final Beam so the second fold and its origin metadata
   // are compared directly with the legacy path and CPU reference.
@@ -389,7 +389,7 @@ int main() {
 #if DUETANN_PERSISTENT_WIDE_SORT
     run_matrix(256, 128);
 #endif
-    // Exercise the Beam=256 register top-k reduction (stable-run policy; the
+    // Exercise the Beam=256 register top-k reduction (co-rank policy; the
     // legacy compact-final-256 variant joins in legacy-enabled builds).
     run_matrix(128, 256);
 #if DUETANN_PERSISTENT_WIDE_SORT

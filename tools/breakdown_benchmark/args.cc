@@ -379,6 +379,34 @@ Args parse_args(int argc, char** argv) {
         require_value("--maintenance-timeout-ms"), "--maintenance-timeout-ms");
     } else if (flag == "--skip-maintenance-drain") {
       args.skip_maintenance_drain = true;
+    } else if (flag == "--stage1-recall-before-drain") {
+      args.stage1_recall_before_drain = true;
+    } else if (flag == "--stage1-recall-checkpoint-interval") {
+      args.stage1_recall_checkpoint_interval = parse_unsigned_argument<size_t>(
+        require_value("--stage1-recall-checkpoint-interval"),
+        "--stage1-recall-checkpoint-interval");
+    } else if (flag == "--stage1-self-recall-queries") {
+      args.stage1_self_recall_queries = parse_unsigned_argument<size_t>(
+        require_value("--stage1-self-recall-queries"),
+        "--stage1-self-recall-queries");
+    } else if (flag == "--stage1-groundtruth-dir") {
+      args.stage1_groundtruth_dir = require_value("--stage1-groundtruth-dir");
+    } else if (flag == "--stage1-checkpoint-json") {
+      args.stage1_checkpoint_json = require_value("--stage1-checkpoint-json");
+    } else if (flag == "--stage2-resume-notice-file") {
+      args.stage2_resume_notice_file = require_value("--stage2-resume-notice-file");
+    } else if (flag == "--two-stage-recall-interval-seconds") {
+      args.two_stage_recall_interval_seconds = parse_unsigned_argument<size_t>(
+        require_value("--two-stage-recall-interval-seconds"),
+        "--two-stage-recall-interval-seconds");
+    } else if (flag == "--two-stage-recall-queries") {
+      args.two_stage_recall_queries = parse_unsigned_argument<size_t>(
+        require_value("--two-stage-recall-queries"),
+        "--two-stage-recall-queries");
+    } else if (flag == "--two-stage-samples-json") {
+      args.two_stage_samples_json = require_value("--two-stage-samples-json");
+    } else if (flag == "--two-stage-groundtruth-file") {
+      args.two_stage_groundtruth_file = require_value("--two-stage-groundtruth-file");
     } else {
       throw std::runtime_error("unknown argument: " + flag);
     }
@@ -586,6 +614,37 @@ Args parse_args(int argc, char** argv) {
   } else if (args.write_threads != 0) {
     throw std::runtime_error(
       "--write-threads is only valid with write_rate_limited mode");
+  }
+  if (args.stage1_recall_before_drain &&
+      (args.recall_only || args.groundtruth_file.empty() ||
+       args.insert_start_id == 0 || args.stage2_resume_notice_file.empty())) {
+    throw std::runtime_error(
+      "--stage1-recall-before-drain requires a non-recall workload, dynamic "
+      "groundtruth, an explicit insert start ID, and a resume notice file");
+  }
+  if (args.stage1_recall_checkpoint_interval != 0 &&
+      (!args.stage1_recall_before_drain || use_time_mode ||
+       (args.workload != "insert" && args.workload != "both") ||
+       args.measure_ops == 0 ||
+       args.measure_ops % args.stage1_recall_checkpoint_interval != 0 ||
+       args.stage1_groundtruth_dir.empty() ||
+       args.stage1_checkpoint_json.empty())) {
+    throw std::runtime_error(
+      "Stage1 checkpoints require fixed-op insert workload, whole checkpoint "
+      "intervals, --stage1-recall-before-drain, --stage1-groundtruth-dir, "
+      "and --stage1-checkpoint-json");
+  }
+  if (args.two_stage_recall_interval_seconds != 0) {
+    if (args.workload != "mixed" || args.recall_only || !use_time_mode ||
+        args.insert_file.empty() || args.write_insert_ratio <= 0.0 ||
+        args.write_upsert_ratio != 0.0 || args.write_delete_ratio != 0.0) {
+      throw std::runtime_error(
+        "two-stage recall sampling requires a timed append-only mixed "
+        "workload, an insert file, and positive recall queries");
+    }
+  } else if (!args.two_stage_samples_json.empty()) {
+    throw std::runtime_error(
+      "--two-stage-samples-json requires two-stage recall sampling");
   }
   return args;
 }

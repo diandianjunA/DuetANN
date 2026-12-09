@@ -754,6 +754,9 @@ std::pair<bool, size_t> Stage2Worker::drain_ready_contexts() {
 
 
 Stage2Worker::Stage2Context* Stage2Worker::try_admit_context() {
+    if (node_.storage_owner_stage2_paused_.load(std::memory_order_acquire)) {
+      return nullptr;
+    }
     const Stage2AdmissionDecision admission = decide_stage2_admission(
       states.full(),
       node_.storage_owner_maintenance_shutdown_.load(std::memory_order_acquire));

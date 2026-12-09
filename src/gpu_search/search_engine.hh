@@ -46,7 +46,8 @@ public:
     std::span<const u64> target_sequences,
     std::chrono::milliseconds timeout,
     std::vector<u64>* durable_sequences = nullptr,
-    std::vector<u64>* effective_target_sequences = nullptr) = 0;
+    std::vector<u64>* effective_target_sequences = nullptr,
+    bool follow_new_reservations = true) = 0;
   virtual std::vector<std::optional<maintenance_telemetry::Snapshot>>
     read_maintenance_telemetry() = 0;
   // Point-in-time per-shard Stage2 watermarks for the compute-side sender

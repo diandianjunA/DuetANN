@@ -120,7 +120,8 @@ struct HostOrchestratedSearchEngine::Impl {
   bool wait_for_maintenance(std::span<const u64> target_sequences,
                             std::chrono::milliseconds timeout,
                             std::vector<u64>* durable_sequences,
-                            std::vector<u64>* effective_target_sequences);
+                            std::vector<u64>* effective_target_sequences,
+                            bool follow_new_reservations);
   std::vector<std::optional<maintenance_telemetry::Snapshot>>
   read_maintenance_telemetry();
   std::vector<MaintenanceWatermark> read_maintenance_watermarks();
@@ -184,6 +185,7 @@ struct HostOrchestratedSearchEngine::Impl {
   u32 dynamic_code_record_bytes{};
   u32 dynamic_code_record_stride{};
   u32 graph_entry_bytes{};
+  u32 graph_scratch_stride{};
   u32 graph_entry_capacity{};
   u32 score_capacity{};
   u32 exact_capacity{};

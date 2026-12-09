@@ -52,15 +52,39 @@ u64 MemoryNode::arm_storage_owner_maintenance_batch(
     }
   }
 
-  // Publish the already validated physical-home request into the bounded
-  // accepted backlog before the authority can ACK it. This permit is wholly
-  // independent of active Stage2 contexts/search lanes: a maintenance worker
-  // claims those resources only after it pops a visible descriptor. Parking
+  // In normal mode, publish the already validated physical-home request into
+  // the bounded accepted backlog before the authority can ACK it. This permit
+  // is wholly independent of active Stage2 contexts/search lanes: a
+  // maintenance worker claims those resources only after it pops a visible
+  // descriptor. Parking
   // here therefore means the complete configured backlog is full, not merely
   // that the execution window is busy. Retrying the whole RPC would repeat
   // deduplication, graph publication bookkeeping, and response construction
   // while making no durable progress.
   const size_t task_count = tasks.size();
+  if (config.storage_owner_stage2_disabled) {
+    vec<u32> work_items(task_count, 1);
+    u64 first_sequence = 0;
+    while (first_sequence == 0 &&
+           !storage_insert_shutdown_.load(std::memory_order_acquire) &&
+           !storage_owner_maintenance_shutdown_.load(
+             std::memory_order_acquire)) {
+      first_sequence = try_begin_storage_owner_maintenance_batch(
+        span<const u32>{work_items});
+      if (first_sequence != 0) break;
+      std::unique_lock<std::mutex> lock(storage_owner_maintenance_mutex_);
+      storage_owner_maintenance_cv_.wait_for(
+        lock, std::chrono::milliseconds(1));
+    }
+    if (first_sequence == 0) return 0;
+    storage_owner_maintenance_finalize_enqueued_.fetch_add(
+      task_count, std::memory_order_relaxed);
+    for (size_t item = 0; item < task_count; ++item) {
+      complete_storage_owner_maintenance_sequence(
+        first_sequence + static_cast<u64>(item));
+    }
+    return first_sequence;
+  }
   {
     std::unique_lock<std::mutex> lock(storage_owner_maintenance_mutex_);
     storage_owner_maintenance_cv_.wait(lock, [&]() {

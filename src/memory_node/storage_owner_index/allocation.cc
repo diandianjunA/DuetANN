@@ -612,10 +612,14 @@ bool MemoryNode::mark_node_deleted(RemotePtr rptr, u32 generation) {
   vamana::hot_graph::store_u16_le(
     entry.data() + 2,
     vamana::hot_graph::checksum16(entry.data(), entry.size()));
+  byte_t* target = index_buffer_.get_full_buffer() + hot_offset;
   if (local_shard(rptr.memory_node())) {
-    std::memcpy(index_buffer_.get_full_buffer() + hot_offset,
-                entry.data(), entry.size());
+    std::atomic_ref<u32>(*reinterpret_cast<u32*>(target + 12)).store(
+      publishing_version, std::memory_order_release);
+    std::memcpy(target, entry.data(), entry.size());
   } else {
+    remote_write_bytes(rptr.memory_node(), hot_offset + 12,
+                       entry.data() + 12, sizeof(publishing_version), 0);
     remote_write_bytes(rptr.memory_node(), hot_offset, entry.data(), entry.size(), 0);
   }
   vamana::hot_graph::store_u32_le(entry.data() + 12, committed_version);
@@ -623,7 +627,6 @@ bool MemoryNode::mark_node_deleted(RemotePtr rptr, u32 generation) {
     vamana::hot_graph::checksum16(entry.data(), entry.size());
   vamana::hot_graph::store_u16_le(entry.data() + 2, committed_checksum);
   if (local_shard(rptr.memory_node())) {
-    byte_t* target = index_buffer_.get_full_buffer() + hot_offset;
     std::atomic_ref<u16>(*reinterpret_cast<u16*>(target + 2)).store(
       committed_checksum, std::memory_order_release);
     std::atomic_ref<u32>(*reinterpret_cast<u32*>(target + 12)).store(

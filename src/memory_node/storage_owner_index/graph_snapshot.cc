@@ -67,7 +67,7 @@ bool MemoryNode::read_graph_adjacency(RemotePtr rptr,
       vamana::hot_graph::provisional_count(read_buffer);
     if (!local_shard(rptr.memory_node()) && graph_extent_enabled_) {
       u32 required_bytes = 0;
-      lib_assert(gpu_search::graph_record_validation::required_live_extent_bytes(
+      lib_assert(gpu_search::graph_record_validation::required_class_guided_bytes(
                    read_buffer, transfer_bytes, VamanaNode::R,
                    VamanaNode::graph_entry_capacity(), required_bytes),
                  "validated graph snapshot has an invalid extent header");
@@ -326,7 +326,7 @@ size_t MemoryNode::read_graph_adjacencies_batched_into(
           if (graph_extent_enabled_) {
             u32 required_bytes = 0;
             lib_assert(
-              gpu_search::graph_record_validation::required_live_extent_bytes(
+              gpu_search::graph_record_validation::required_class_guided_bytes(
                 read.buffer, read.transfer_bytes, VamanaNode::R,
                 VamanaNode::graph_entry_capacity(), required_bytes),
               "validated batched graph snapshot has an invalid extent header");

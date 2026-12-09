@@ -335,6 +335,9 @@ class MemoryNode {
 public:
   explicit MemoryNode(Configuration& config);
   void request_shutdown();
+  void resume_storage_owner_stage2() {
+    storage_owner_stage2_paused_.store(false, std::memory_order_release);
+  }
   static bool mutation_completion_trace_enabled() {
     return service::storage_owner::mutation_completion_trace_enabled();
   }
@@ -1511,6 +1514,7 @@ private:
   vec<std::unique_ptr<bounded::Queue<Stage2ReverseCompletion>>>
     storage_owner_reverse_completions_;
   std::atomic<bool> storage_owner_maintenance_shutdown_{false};
+  std::atomic<bool> storage_owner_stage2_paused_{false};
   std::atomic<u64> storage_owner_maintenance_enqueued_{0};
   std::atomic<u64> storage_owner_maintenance_finalize_enqueued_{0};
   std::atomic<u64> storage_owner_maintenance_cleanup_enqueued_{0};

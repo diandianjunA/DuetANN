@@ -35,7 +35,8 @@ public:
     std::span<const u64> target_sequences,
     std::chrono::milliseconds timeout,
     std::vector<u64>* durable_sequences = nullptr,
-    std::vector<u64>* effective_target_sequences = nullptr) override;
+    std::vector<u64>* effective_target_sequences = nullptr,
+    bool follow_new_reservations = true) override;
   std::vector<std::optional<maintenance_telemetry::Snapshot>>
     read_maintenance_telemetry() override;
   std::vector<MaintenanceWatermark> read_maintenance_watermarks() override;

@@ -1,5 +1,6 @@
 #include "memory_node/peer_rpc/detail.hh"
 #include "memory_node/peer_rpc/stage1_control_fanout_policy.hh"
+#include "memory_node/storage_owner_index/reconcile_reverse_policy.hh"
 #include "memory_node/storage_owner_index/stage1_reachability_policy.hh"
 #include "memory_node/storage_owner_index/vector_snapshot_policy.hh"
 
@@ -308,6 +309,29 @@ MemoryNode::prepare_local_stage1_item(
     // provisional node's outgoing graph before trying a new parent set.
     ++bridge_refreshes;
     if (bridge_refreshes > kBridgeRefreshLimit) {
+      for (const RemotePtr parent : bridge_targets) {
+        const ReconcileReverseOp stable_attachment{
+          .target_raw = parent.raw_address,
+          .old_candidate_raw = 0,
+          .new_candidate_raw = target.raw_address,
+          .placement_sequence = item.client_batch_id,
+          .id = item.id,
+          .generation = item.generation,
+          .kind = static_cast<u32>(
+            ReconcileReverseOpKind::promote_stable_bridge),
+        };
+        vec<ReconcileReverseResult> attachment_results;
+        if (reconcile_reverse_ops_one_sided(
+              span<const ReconcileReverseOp>{&stable_attachment, 1}, config,
+              attachment_results) &&
+            attachment_results.size() == 1 &&
+            authority::reconcile_reverse_postcondition_holds(
+              stable_attachment, attachment_results.front())) {
+          backlink_targets.push_back(parent);
+          break;
+        }
+      }
+      if (!backlink_targets.empty()) break;
       const u64 retirement_sequence =
         begin_storage_owner_maintenance_sequence(1);
       (void)mark_node_deleted(target, item.generation);

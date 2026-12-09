@@ -71,7 +71,7 @@ __device__ void validate_frontier_owner_batch(
       params.speculative_graph_request_handles[request_base + index];
     u32 required_bytes = 0;
     const bool prefix_valid =
-      graph_record_validation::required_live_extent_bytes(
+      graph_record_validation::required_class_guided_bytes(
         record, transferred_bytes, params.graph_degree,
         params.graph_entry_capacity, required_bytes);
     const bool partial = transferred_bytes < params.graph_entry_bytes;
@@ -378,6 +378,8 @@ __host__ __device__
 // counts logical reads accepted as short prefixes without a full-record retry.
 struct DynamicGraphTelemetry {
   u64 read_bytes{};
+  u64* total_graph_read_bytes{};
+  u32* total_remote_batches{};
   u32 short_reads{};
   u32 full_reads{};
   u32 fallback_reads{};
@@ -390,11 +392,11 @@ __device__ __forceinline__ void account_full_record_avoidance_hit(
     const PersistentKernelParams& params, u32 transfer_bytes,
     graph_record_validation::SnapshotState snapshot,
     DynamicGraphTelemetry* telemetry) {
-  const bool live_extent =
-    params.graph_read_policy == static_cast<u32>(GraphReadPolicy::live_extent);
+  const bool class_guided =
+    params.graph_read_policy == static_cast<u32>(GraphReadPolicy::class_guided);
   if (telemetry == nullptr || telemetry->full_record_avoidance_hits == nullptr ||
       !graph_record_validation::is_full_record_avoidance_hit(
-        live_extent, transfer_bytes < params.graph_entry_bytes, snapshot)) {
+        class_guided, transfer_bytes < params.graph_entry_bytes, snapshot)) {
     return;
   }
   atomicAdd(telemetry->full_record_avoidance_hits, 1u);
@@ -423,19 +425,19 @@ __device__ __forceinline__ void add_dynamic_graph_read_telemetry(
 // Validate an asynchronously fetched frontier payload in the consuming query
 // CTA. Publishing the CQ completion no longer depends on owner-side checksum
 // work or a cross-thread system fence; the same snapshot/incarnation and
-// Live-Extent rules are applied after the completion acquire.
+// Class-guided reads rules are applied after the completion acquire.
 __device__ FrontierValidationState validate_frontier_record_local(
   const PersistentKernelParams& params, u32 query_slot,
   const FrontierRobEntry& entry,
   DynamicGraphTelemetry* dynamic_telemetry = nullptr) {
-  const u8* record = graph_record_pointer(
+  u8* record = graph_record_pointer(
     params, query_slot,
     kGraphScratchBit | static_cast<u32>(entry.scratch_slot));
   if (record == nullptr || entry.transfer_bytes == 0) {
     return FrontierValidationState::invalid_snapshot;
   }
   u32 required_bytes = 0;
-  const bool prefix_valid = graph_record_validation::required_live_extent_bytes(
+  const bool prefix_valid = graph_record_validation::required_class_guided_bytes(
     record, entry.transfer_bytes, params.graph_degree,
     params.graph_entry_capacity, required_bytes);
   if (!prefix_valid) {
@@ -456,6 +458,12 @@ __device__ FrontierValidationState validate_frontier_record_local(
       ? classify_short_graph_record(params, record, entry.transfer_bytes,
                                     entry.node_handle)
       : classify_graph_record(params, record, entry.node_handle);
+  if (snapshot == graph_record_validation::SnapshotState::valid) {
+    const bool publication_stable =
+      graph_record_validation::graph_publication_stable_across_read(
+        record, record + params.graph_entry_bytes);
+    if (!publication_stable) return FrontierValidationState::invalid_snapshot;
+  }
   if (snapshot == graph_record_validation::SnapshotState::valid) {
     account_full_record_avoidance_hit(
       params, entry.transfer_bytes, snapshot, dynamic_telemetry);
@@ -503,7 +511,7 @@ struct CoreFrontierTelemetry {
 struct TailAdmissionCorrection {
   u32 rejected_batches{};
   u32 rejected_reads{};
-  u32 rejected_live_extent_reads{};
+  u32 rejected_class_guided_reads{};
   u32 rejected_full_record_reads{};
   u64 rejected_bytes{};
 };

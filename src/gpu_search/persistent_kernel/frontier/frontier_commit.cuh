@@ -553,9 +553,9 @@ __device__ __noinline__ void plan_commit_frontier(
   if (threadIdx.x == 0) critical_fetch_count = 0;
   __syncthreads();
 
-  // Coupled Stable-Run + Live-Extent baseline: no ROB state exists and every
+  // Coupled Stable-Run + Class-guided reads baseline: no ROB state exists and every
   // authoritative commit item is a critical fetch. Keep this path to one
-  // ballot/compaction warp so ASFE instrumentation cannot tax the reference
+  // ballot/compaction warp so decoupled-search-progression instrumentation cannot tax the reference
   // execution.
   if (controller.max_issue_width == controller.commit_width) {
     if (threadIdx.x < kPersistentFrontierRobCapacity) {

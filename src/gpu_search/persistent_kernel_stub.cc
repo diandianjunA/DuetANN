@@ -18,7 +18,7 @@ namespace {
 }  // namespace
 
 PersistentKernelOccupancy inspect_persistent_search_kernel(
-  u32 /*threads*/, bool /*enable_asfe*/, u32 /*pq_subquantizers*/) {
+  u32 /*threads*/, bool /*enable_decoupled_search_progression*/, u32 /*pq_subquantizers*/) {
   throw_no_gpunetio("inspect_persistent_search_kernel");
 }
 

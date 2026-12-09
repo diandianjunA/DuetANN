@@ -11,7 +11,7 @@
 #include "vamana/graph_extent_policy.hh"
 
 // The production persistent query kernel runs 128-thread CTAs with the
-// stable-run beam merge.  The 256-thread (wide) and legacy merge sort paths
+// co-rank prepared-run beam merge.  The 256-thread (wide) and legacy merge sort paths
 // exist for ablation builds only; leaving them compiled out keeps the CTA's
 // static shared-memory footprint small enough for three resident CTAs per SM
 // on GA102 (100-KiB shared/SM).  Override at configure time with
@@ -121,6 +121,36 @@ __host__ __device__
   const u64 trailer_offset = exact_record_trailer_offset(record_bytes);
   return prefix_iova <= ~u64{0} - trailer_offset &&
          prefix_iova + trailer_offset == trailer_iova;
+}
+
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+  inline constexpr bool
+  graph_publication_trailer_layout(
+    u64 prefix_remote_offset, u64 prefix_local_iova, u64 graph_scratch_iova,
+    u32 graph_entry_bytes, u32 graph_scratch_stride, u64& trailer_remote_offset,
+    u64& trailer_local_iova) {
+  constexpr u32 version_offset = 12;
+  constexpr u32 version_bytes = sizeof(u32);
+  if (graph_scratch_stride == 0 || prefix_local_iova < graph_scratch_iova ||
+      graph_entry_bytes > graph_scratch_stride ||
+      version_bytes > graph_scratch_stride - graph_entry_bytes) {
+    return false;
+  }
+  const u64 relative_iova = prefix_local_iova - graph_scratch_iova;
+  const u64 record_local_iova =
+    graph_scratch_iova + relative_iova / graph_scratch_stride *
+                           graph_scratch_stride;
+  const u64 prefix_offset = prefix_local_iova - record_local_iova;
+  if (prefix_offset > prefix_remote_offset ||
+      prefix_remote_offset - prefix_offset > ~u64{0} - version_offset ||
+      record_local_iova > ~u64{0} - graph_entry_bytes) {
+    return false;
+  }
+  trailer_remote_offset = prefix_remote_offset - prefix_offset + version_offset;
+  trailer_local_iova = record_local_iova + graph_entry_bytes;
+  return true;
 }
 
 inline constexpr u32 kRemoteOffsetUnitBits = 34;
@@ -308,7 +338,7 @@ enum class DirectBatchPriority : u32 {
 // train as its prefix. The owner inserts a real mlx5 initiator fence on the
 // first suffix READ, so the suffix observes memory only after every prefix
 // READ has completed. This is used by exact rerank's second header snapshot;
-// unlike an ASFE shadow suffix, it is reserved during critical admission and
+// unlike an decoupled-search-progression shadow suffix, it is reserved during critical admission and
 // can never be rejected merely because the service boundary has no spare SQ
 // credit.
 inline constexpr u8 kDirectBatchFlagMandatoryFencedTail = 1u << 0;
@@ -321,9 +351,25 @@ inline constexpr u8 kDirectBatchFlagMandatoryFencedTail = 1u << 0;
 // Keep this distinct from the original exact-snapshot flag so widening the
 // suffix cannot silently weaken the established 2*M descriptor ABI.
 inline constexpr u8 kDirectBatchFlagMixedMandatoryFencedTail = 1u << 1;
+// Graph reads append a four-byte publication-version read after the record
+// prefix. Unlike exact-record trailers, the request array contains only the
+// prefix entries; the owner derives each trailer address from graph scratch.
+inline constexpr u8 kDirectBatchFlagGraphPublicationTail = 1u << 2;
 inline constexpr u8 kDirectBatchKnownFlags =
   kDirectBatchFlagMandatoryFencedTail |
-  kDirectBatchFlagMixedMandatoryFencedTail;
+  kDirectBatchFlagMixedMandatoryFencedTail |
+  kDirectBatchFlagGraphPublicationTail;
+
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+  inline constexpr bool
+  direct_batch_mandatory_tail_flags_valid(u8 flags) {
+  const bool exact = (flags & kDirectBatchFlagMandatoryFencedTail) != 0;
+  const bool mixed = (flags & kDirectBatchFlagMixedMandatoryFencedTail) != 0;
+  const bool graph = (flags & kDirectBatchFlagGraphPublicationTail) != 0;
+  return graph ? (!exact && !mixed) : (exact != mixed);
+}
 
 // exactify_into_beam normalizes successful fenced trains, successful legacy
 // fallbacks, and empty shards to status zero. A remaining non-zero status is
@@ -407,7 +453,7 @@ enum class QueryRdmaTraceMode : u32 {
 enum class GraphReadPolicy : u32 {
   fixed = 0,
   header_neighbor = 1,
-  live_extent = 2,
+  class_guided = 2,
 };
 
 // Completion is intentionally limited to a software-visible owner priority
@@ -837,7 +883,7 @@ struct PersistentKernelOccupancy {
 // analytical register-only estimate is not sufficient because CUDA also
 // accounts for allocation granularity and every other per-CTA resource.
 PersistentKernelOccupancy inspect_persistent_search_kernel(
-  u32 threads, bool enable_asfe = true,
+  u32 threads, bool enable_decoupled_search_progression = true,
   u32 pq_subquantizers = kPersistentRuntimePqSubquantizers);
 
 void launch_persistent_search(cudaStream_t stream,

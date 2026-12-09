@@ -11,6 +11,8 @@ struct MetisRepartitionOptions {
   filepath_t reuse_model;
   // Source index partition strategy the input metadata must declare.
   str input_strategy{"balanced"};
+  // Target shard count; zero preserves the source shard count.
+  u32 num_memory_nodes{0};
   // Partition strategy used to re-place nodes in the output index.
   str output_strategy{"metis"};
   // Lloyd kmeans tuning, only consumed when output_strategy == "kmeans".

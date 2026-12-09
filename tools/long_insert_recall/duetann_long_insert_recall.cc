@@ -555,7 +555,7 @@ Args parse_args(int argc, char** argv) {
          "--require-precomputed-groundtruth");
   }
 #ifndef DUETANN_LONG_INSERT_WITH_FAISS_CPU
-  if (args.dynamic_groundtruth) {
+  if (args.dynamic_groundtruth && !args.require_precomputed_groundtruth) {
     fail("dynamic groundtruth requires a build with FaissCPU");
   }
 #endif
@@ -988,7 +988,8 @@ InsertStats run_insert_phase(ComputeService& service,
       (queries == nullptr || baseline_groundtruth == nullptr)) {
     fail("periodic recall has no query or baseline groundtruth input");
   }
-  if (args.dynamic_groundtruth && base_rows == nullptr) {
+  if (args.dynamic_groundtruth && !args.require_precomputed_groundtruth &&
+      base_rows == nullptr) {
     fail("dynamic groundtruth has no base vectors");
   }
 
@@ -1315,12 +1316,16 @@ int run_with_service(ComputeService& service, const Args& args) {
 
   std::optional<VectorRows> base_rows;
   if (args.dynamic_groundtruth) {
-    std::cerr << "[long-insert] loading base vectors: "
-              << args.base_vector_file << std::endl;
-    base_rows = read_vector_rows(args.base_vector_file);
-    std::cerr << "[long-insert] base rows=" << base_rows->count
-              << " dim=" << base_rows->dim
-              << " dtype=" << vector_dtype_name(base_rows->dtype) << std::endl;
+    if (args.require_precomputed_groundtruth) {
+      base_rows.emplace();
+    } else {
+      std::cerr << "[long-insert] loading base vectors: "
+                << args.base_vector_file << std::endl;
+      base_rows = read_vector_rows(args.base_vector_file);
+      std::cerr << "[long-insert] base rows=" << base_rows->count
+                << " dim=" << base_rows->dim
+                << " dtype=" << vector_dtype_name(base_rows->dtype) << std::endl;
+    }
   }
 
   if (args.insert_row_offset > insert_rows.count) {
@@ -1521,6 +1526,7 @@ int run_with_service(ComputeService& service, const Args& args) {
       {"k", final_self_recall->summary.k},
       {"hit_rate", final_self_recall->summary.recall},
       {"missed_insert_ids", final_self_recall->missed_insert_ids},
+      {"result_ids", final_self_recall->result_ids},
     };
     const double overlap = result_overlap_at_k(
       *stage1_self_recall, *final_self_recall);

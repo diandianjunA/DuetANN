@@ -208,7 +208,7 @@ void print_result(
     const MicrobenchResult& result,
     double cycles_per_microsecond) {
   const char* name =
-    policy == BeamMergePolicy::legacy ? "legacy" : "stable-run";
+    policy == BeamMergePolicy::legacy ? "legacy" : "co-rank";
   const double divisor = static_cast<double>(kMeasuredIterations);
   const double total = static_cast<double>(result.total_cycles) / divisor;
   const double prepare = static_cast<double>(result.prepare_cycles) / divisor;

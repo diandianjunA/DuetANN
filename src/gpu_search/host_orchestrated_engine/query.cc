@@ -225,7 +225,7 @@ void HostOrchestratedSearchEngine::Impl::fetch_graph_wave(
   std::vector<State> states(wave.size());
   std::vector<ReadRequest> reads;
   reads.reserve(wave.size());
-  const bool adaptive = config.gpu_query_graph_read_policy == "live-extent";
+  const bool adaptive = config.gpu_query_graph_read_policy == "class-guided";
   for (size_t item = 0; item < wave.size(); ++item) {
     Candidate& candidate = *wave[item];
     ResolvedRecord record;
@@ -261,8 +261,8 @@ void HostOrchestratedSearchEngine::Impl::fetch_graph_wave(
       adaptive ? graph_record_validation::graph_extent_bytes_for_class(
                    extent_class, graph_entry_bytes, graph_entry_capacity)
                : graph_entry_bytes;
-    const size_t local = graph_scratch_offset + item * graph_entry_bytes;
-    std::memset(lane.scratch + local, 0, graph_entry_bytes);
+    const size_t local = graph_scratch_offset + item * graph_scratch_stride;
+    std::memset(lane.scratch + local, 0, graph_scratch_stride);
     states[item] = {
       .record = record,
       .bytes = bytes,
@@ -302,6 +302,41 @@ void HostOrchestratedSearchEngine::Impl::fetch_graph_wave(
   engine.telemetry_.critical_misses.fetch_add(reads.size(),
                                               std::memory_order_relaxed);
 
+  const auto read_post_publication_versions = [&]() {
+    std::vector<ReadRequest> validation_reads;
+    validation_reads.reserve(states.size());
+    for (size_t item = 0; item < states.size(); ++item) {
+      const State& state = states[item];
+      if (!state.active || state.stale) continue;
+      const size_t local = graph_scratch_offset + item * graph_scratch_stride;
+      validation_reads.push_back({
+        .shard = state.record.shard,
+        .remote_offset = state.record.graph_offset +
+          graph_record_validation::kGraphPublicationVersionOffset,
+        .local_offset = local + graph_entry_bytes,
+        .bytes = sizeof(u32),
+      });
+      engine.telemetry_.graph_read_bytes.fetch_add(
+        sizeof(u32), std::memory_order_relaxed);
+      engine.telemetry_.critical_graph_bytes.fetch_add(
+        sizeof(u32), std::memory_order_relaxed);
+      if (!state.record.immutable_base) {
+        engine.telemetry_.dynamic_graph_read_bytes.fetch_add(
+          sizeof(u32), std::memory_order_relaxed);
+      }
+    }
+    if (validation_reads.empty()) return;
+    read_batch(lane, validation_reads, true);
+    engine.telemetry_.graph_page_requests.fetch_add(
+      validation_reads.size(), std::memory_order_relaxed);
+    engine.telemetry_.critical_graph_reads.fetch_add(
+      validation_reads.size(), std::memory_order_relaxed);
+    engine.telemetry_.graph_shard_batches.fetch_add(
+      populated_shards<ReadRequest>(validation_reads, index.shards.size()),
+      std::memory_order_relaxed);
+  };
+  read_post_publication_versions();
+
   // A checksum failure is normally a read racing a whole-record graph
   // publication, not persistent corruption.  Under the coupled baseline,
   // hundreds of host query lanes can repeatedly hit the same centroid-near
@@ -324,8 +359,8 @@ void HostOrchestratedSearchEngine::Impl::fetch_graph_wave(
       State& state = states[item];
       if (!state.active || state.stale) continue;
       const byte_t* record =
-        lane.scratch + graph_scratch_offset + item * graph_entry_bytes;
-      const auto snapshot =
+        lane.scratch + graph_scratch_offset + item * graph_scratch_stride;
+      auto snapshot =
         state.partial
           ? graph_record_validation::classify_zero_extended_snapshot(
               record, state.bytes, graph_entry_bytes, config.R,
@@ -333,9 +368,14 @@ void HostOrchestratedSearchEngine::Impl::fetch_graph_wave(
           : graph_record_validation::classify_snapshot(
               record, graph_entry_bytes, config.R, graph_entry_capacity,
               wave[item]->pointer.incarnation());
+      if (snapshot == graph_record_validation::SnapshotState::valid &&
+          !graph_record_validation::graph_publication_stable_across_read(
+            record, record + graph_entry_bytes)) {
+        snapshot = graph_record_validation::SnapshotState::invalid;
+      }
       if (snapshot == graph_record_validation::SnapshotState::valid) {
         u32 required_bytes = 0;
-        if (adaptive && graph_record_validation::required_live_extent_bytes(
+        if (adaptive && graph_record_validation::required_class_guided_bytes(
                           record, state.bytes, config.R, graph_entry_capacity,
                           required_bytes)) {
           const u8 required_class =
@@ -408,7 +448,7 @@ void HostOrchestratedSearchEngine::Impl::fetch_graph_wave(
           maximum_batch_attempts, kFullGraphSnapshotAttempts);
       if (!attempts_remain) {
         const byte_t* failed_record =
-          lane.scratch + graph_scratch_offset + item * graph_entry_bytes;
+          lane.scratch + graph_scratch_offset + item * graph_scratch_stride;
         const u16 stored_checksum =
           static_cast<u16>(failed_record[2]) |
           static_cast<u16>(static_cast<u16>(failed_record[3]) << 8);
@@ -442,8 +482,8 @@ void HostOrchestratedSearchEngine::Impl::fetch_graph_wave(
       }
       state.partial = false;
       state.bytes = graph_entry_bytes;
-      const size_t local = graph_scratch_offset + item * graph_entry_bytes;
-      std::memset(lane.scratch + local, 0, graph_entry_bytes);
+      const size_t local = graph_scratch_offset + item * graph_scratch_stride;
+      std::memset(lane.scratch + local, 0, graph_scratch_stride);
       retry.push_back({
         .shard = state.record.shard,
         .remote_offset = state.record.graph_offset,
@@ -477,6 +517,7 @@ void HostOrchestratedSearchEngine::Impl::fetch_graph_wave(
                                                     std::memory_order_relaxed);
     engine.telemetry_.critical_graph_reads.fetch_add(retry.size(),
                                                      std::memory_order_relaxed);
+    read_post_publication_versions();
   }
   engine.telemetry_.gpu_graph_validation_ns.fetch_add(
     validation_ns, std::memory_order_relaxed);
@@ -487,7 +528,7 @@ void HostOrchestratedSearchEngine::Impl::fetch_graph_wave(
     if (host_orchestrated_policy::graph_snapshot_decodable(
           states[item].validated, states[item].stale)) {
       const byte_t* record =
-        lane.scratch + graph_scratch_offset + item * graph_entry_bytes;
+        lane.scratch + graph_scratch_offset + item * graph_scratch_stride;
       if (!VamanaNode::decode_hot_graph_entry(
             record, decoded.data(), wave[item]->pointer.incarnation())) {
         throw std::runtime_error("host query graph decode failed");

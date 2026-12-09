@@ -33,7 +33,7 @@ __device__ __forceinline__ void apply_tail_admission_correction(
   const u32 rejected_batches = correction.rejected_batches;
   const u32 rejected_reads = correction.rejected_reads;
   const u64 rejected_bytes = correction.rejected_bytes;
-  const u32 rejected_live = correction.rejected_live_extent_reads;
+  const u32 rejected_live = correction.rejected_class_guided_reads;
   const u32 rejected_full = correction.rejected_full_record_reads;
 
   // Split issue accounting is intentionally optimistic because the producer
@@ -204,7 +204,7 @@ __device__ __forceinline__ void set_dynamic_graph_completion(
   completion.dynamic_graph_fallback_reads = telemetry.fallback_reads;
   completion.dynamic_graph_hint_promotions = telemetry.hint_promotions;
   completion.dynamic_graph_hint_demotions = telemetry.hint_demotions;
-  if (graph_read_policy == static_cast<u32>(GraphReadPolicy::live_extent) &&
+  if (graph_read_policy == static_cast<u32>(GraphReadPolicy::class_guided) &&
       telemetry.full_record_avoidance_hits != nullptr) {
     completion.graph_full_record_avoidance_hits = *telemetry.full_record_avoidance_hits;
     completion.graph_full_record_avoidance_misses =
@@ -221,11 +221,11 @@ __device__ void set_beam_merge_completion(
   completion.beam_merge_materialize_cycles = breakdown.materialize;
 }
 
-template <bool EnableAsfe>
+template <bool EnableDecoupledSearchProgression>
 __device__ __forceinline__ void set_terminal_exact_cache_completion(
     CompletionDescriptor& completion,
     const TerminalExactCacheState& cache) {
-  if constexpr (EnableAsfe) {
+  if constexpr (EnableDecoupledSearchProgression) {
     completion.terminal_exact_cache_attempted_queries =
       cache.attempted != 0 ? 1u : 0u;
     completion.terminal_exact_cache_issued_records = cache.issued_records;
@@ -313,7 +313,7 @@ __device__ __noinline__ void set_frontier_completion_full(
   completion.core_ready_waves = core_ready_waves;
 }
 
-template <bool EnableAsfe>
+template <bool EnableDecoupledSearchProgression>
 __device__ __forceinline__ void set_frontier_completion(
     CompletionDescriptor& completion,
     u32 logical_expansions,
@@ -348,7 +348,7 @@ __device__ __forceinline__ void set_frontier_completion(
     u32 core_prefetch_queue_rejects,
     u32 core_prefetch_waves,
     u32 core_ready_waves) {
-  if constexpr (EnableAsfe) {
+  if constexpr (EnableDecoupledSearchProgression) {
     set_frontier_completion_full(
       completion, logical_expansions, critical_graph_reads,
       critical_graph_bytes, speculative_graph_reads,
@@ -400,7 +400,7 @@ __device__ __forceinline__ void set_frontier_completion(
   }
 }
 
-template <bool EnableAsfe>
+template <bool EnableDecoupledSearchProgression>
 __device__ __forceinline__ void set_frontier_certificate_completion(
     CompletionDescriptor& completion, u32 reusable_certificates,
     u32 streamed_candidate_runs, u32 ordered_score_batches,
@@ -409,7 +409,7 @@ __device__ __forceinline__ void set_frontier_certificate_completion(
     u32 reusable_issued_certificates,
     u32 ooo_bypassed_parents,
     u32 certificate_rejects) {
-  if constexpr (EnableAsfe) {
+  if constexpr (EnableDecoupledSearchProgression) {
     // DEEC remains available as a focused proof/test primitive; production
     // uses the sort-once reusable PFEC certificate below.
     completion.frontier_telemetry_reserved0 = certificate_rejects;

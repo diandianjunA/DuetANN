@@ -176,6 +176,8 @@ void MemoryNode::start_storage_owner_maintenance_runtime(const Configuration& co
     std::make_unique<StorageOwnerMaintenanceIntent[]>(completion_capacity);
 
   storage_owner_maintenance_shutdown_.store(false, std::memory_order_release);
+  storage_owner_stage2_paused_.store(
+    config.storage_owner_stage2_start_paused, std::memory_order_release);
   {
     std::lock_guard<std::mutex> lock(storage_owner_maintenance_mutex_);
     storage_owner_maintenance_reserved_slots_ = 0;

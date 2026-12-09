@@ -179,10 +179,16 @@ void MemoryNode::write_graph_adjacency(
   vamana::hot_graph::store_u16_le(
     entry.data() + 2,
     vamana::hot_graph::checksum16(entry.data(), entry_size));
+  byte_t* target = index_buffer_.get_full_buffer() + hot_offset;
   if (local_shard(rptr.memory_node())) {
-    // Readers reject the odd publication version until the final even store.
-    std::memcpy(index_buffer_.get_full_buffer() + hot_offset,
-                entry.data(), publication_size);
+    std::atomic_ref<u32>(*reinterpret_cast<u32*>(target + 12)).store(
+      publishing_version, std::memory_order_release);
+  } else {
+    remote_write_bytes(rptr.memory_node(), hot_offset + 12,
+                       entry.data() + 12, sizeof(publishing_version), 0);
+  }
+  if (local_shard(rptr.memory_node())) {
+    std::memcpy(target, entry.data(), publication_size);
   } else {
     remote_write_bytes(
       rptr.memory_node(), hot_offset, entry.data(), publication_size, 0);
@@ -192,7 +198,6 @@ void MemoryNode::write_graph_adjacency(
   const u16 committed_checksum =
     vamana::hot_graph::checksum16(entry.data(), entry_size);
   vamana::hot_graph::store_u16_le(entry.data() + 2, committed_checksum);
-  byte_t* target = index_buffer_.get_full_buffer() + hot_offset;
   if (local_shard(rptr.memory_node())) {
     std::atomic_ref<u16>(*reinterpret_cast<u16*>(target + 2)).store(
       committed_checksum, std::memory_order_release);

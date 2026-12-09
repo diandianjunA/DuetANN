@@ -6,7 +6,7 @@
 
 namespace gpu_search::persistent_kernel_detail {
 
-template <bool EnableAsfe,
+template <bool EnableDecoupledSearchProgression,
           u32 PqSubquantizers = kPersistentRuntimePqSubquantizers>
 __device__ __forceinline__ void process_query(
     const PersistentKernelParams& params,
@@ -14,15 +14,15 @@ __device__ __forceinline__ void process_query(
     adaptive_frontier::ControllerState& frontier_controller) {
   // query_slot is consumed throughout the entire traversal.  Keeping the
   // descriptor field in a per-thread scalar extends one register (and, in
-  // the 128-thread ASFE specialization, one spill value) across every RDMA,
+  // the 128-thread decoupled-search-progression specialization, one spill value) across every RDMA,
   // scoring, and merge phase.  A single CTA-resident copy is broadcast by
   // shared memory and piggybacks on the completion-initialization barrier.
   __shared__ u32 query_slot;
   __shared__ u64 query_started_cycles;
   // Completion is produced by the CTA control lane only.  Keeping one copy
   // in shared memory prevents the large telemetry object from extending every
-  // thread's local stack across the full ASFE query state machine.  That
-  // local lifetime previously forced the 128-thread ASFE specialization to
+  // thread's local stack across the full decoupled-search-progression query state machine.  That
+  // local lifetime previously forced the 128-thread decoupled-search-progression specialization to
   // spill even though all frontier metadata itself was CTA-resident.
   __shared__ CompletionDescriptor shared_completion;
   CompletionDescriptor& completion = shared_completion;
@@ -501,7 +501,7 @@ __device__ __forceinline__ void process_query(
     ooo_completed_parent_mask = 0;
     frontier_reusable_certificates = 0;
     ooo_bypassed_parents = 0;
-    if constexpr (EnableAsfe) {
+    if constexpr (EnableDecoupledSearchProgression) {
       frontier_streamed_candidate_runs = 0;
       ordered_score_batches = 0;
       ordered_score_candidates = 0;
@@ -549,6 +549,8 @@ __device__ __forceinline__ void process_query(
     core_prefetch_waves = 0;
     core_ready_waves = 0;
     dynamic_graph_telemetry = {};
+    dynamic_graph_telemetry.total_graph_read_bytes = &total_graph_read_bytes;
+    dynamic_graph_telemetry.total_remote_batches = &total_remote_batches;
     dynamic_graph_telemetry.full_record_avoidance_hits = &total_graph_full_record_avoidance_hits;
     core_batch_positional = 0;
     certified_mapping_ready = 0;
@@ -592,7 +594,7 @@ __device__ __forceinline__ void process_query(
       .feedback = &tail_feedback,
     };
   }
-  if constexpr (EnableAsfe) {
+  if constexpr (EnableDecoupledSearchProgression) {
     for (u32 shard = threadIdx.x; shard < kPersistentMaxShards;
          shard += blockDim.x) {
       core_batch.issue_timestamp_ns[shard] = 0;
@@ -626,7 +628,7 @@ __device__ __forceinline__ void process_query(
   __syncthreads();
   while (expansions < params.max_expansions) {
     __shared__ u64 speculative_wait_before;
-    if constexpr (EnableAsfe) {
+    if constexpr (EnableDecoupledSearchProgression) {
       // Freeze the authoritative commit prefix before consuming any payload.
       // Completed shard groups may retire ROB entries in any order, but
       // candidate decode, visited, PQ, Beam, and expanded bits remain
@@ -709,7 +711,7 @@ __device__ __forceinline__ void process_query(
         blockDim.x == kApproximateSortThreadsCompact;
       const bool frontier_stable_run_enabled =
         ooo_pipeline_enabled &&
-        EnableAsfe &&
+        EnableDecoupledSearchProgression &&
         params.beam_merge_policy ==
           static_cast<u32>(BeamMergePolicy::stable_run) &&
         expansions + selected_count < params.max_expansions;
@@ -944,7 +946,7 @@ __device__ __forceinline__ void process_query(
         critical_misses += selected_count;
       }
     }
-    if constexpr (!EnableAsfe) {
+    if constexpr (!EnableDecoupledSearchProgression) {
       for (u32 fetch = threadIdx.x; fetch < critical_fetch_count;
            fetch += blockDim.x) {
         critical_fetch_destination_slots[fetch] =
@@ -1031,11 +1033,11 @@ __device__ __forceinline__ void process_query(
         if (lane_in_warp == 0) graph_record_slots[selected] = UINT32_MAX;
       }
       __syncthreads();
-      // A failed critical fetch may race with an already-admitted ASFE wave.
+      // A failed critical fetch may race with an already-admitted decoupled-search-progression wave.
       // The query slot (and its graph scratch) cannot be reused until both
       // owner descriptors have been synchronously drained.  This mirrors the
       // normal end-of-query cleanup and closes the late-DMA overwrite window.
-      if constexpr (EnableAsfe) {
+      if constexpr (EnableDecoupledSearchProgression) {
         (void)finish_query_core_frontier_batch(
           params, descriptor, frontier_rob, core_batch,
           min(params.commit_width,
@@ -1087,7 +1089,7 @@ __device__ __forceinline__ void process_query(
           completion, dynamic_graph_telemetry,
           critical_graph_reads + speculative_graph_reads,
           params.graph_read_policy);
-        set_frontier_completion<EnableAsfe>(
+        set_frontier_completion<EnableDecoupledSearchProgression>(
           completion, logical_expansions, critical_graph_reads,
           critical_graph_bytes, speculative_graph_reads,
           speculative_graph_bytes, speculative_arrived,
@@ -1103,7 +1105,7 @@ __device__ __forceinline__ void process_query(
           core_prefetch_promoted, core_prefetch_stale,
           core_prefetch_queue_rejects, core_prefetch_waves,
           core_ready_waves);
-        set_frontier_certificate_completion<EnableAsfe>(
+        set_frontier_certificate_completion<EnableDecoupledSearchProgression>(
           completion, frontier_reusable_certificates,
           frontier_streamed_candidate_runs, ordered_score_batches,
           ordered_score_candidates, frontier_reusable_prefix_ranks,
@@ -1145,7 +1147,7 @@ __device__ __forceinline__ void process_query(
           dynamic_code_cache_lookup_probes,
           dynamic_code_cache_max_lookup_probes);
         set_beam_merge_completion(completion, beam_merge_breakdown);
-        set_terminal_exact_cache_completion<EnableAsfe>(
+        set_terminal_exact_cache_completion<EnableDecoupledSearchProgression>(
           completion, terminal_exact_cache);
         set_query_trace_completion(params, query_slot, completion);
         device_ring_push(params.completions, completion);
@@ -1155,7 +1157,7 @@ __device__ __forceinline__ void process_query(
     }
 
     // Commit becomes authoritative only after every missing dependency has
-    // completed the full critical Live-Extent/retry path. The frozen Beam
+    // completed the full critical Class-guided reads/retry path. The frozen Beam
     // ranks preserve the legacy whole-batch expansion order.
     if (threadIdx.x == 0 && graph_failed == 0) {
       for (u32 position = 0; position < selected_count; ++position) {
@@ -1245,7 +1247,7 @@ __device__ __forceinline__ void process_query(
       if (threadIdx.x == 0) {
         neighbor_decode_cycles += clock64() - phase_started_cycles;
       }
-      if constexpr (EnableAsfe) {
+      if constexpr (EnableDecoupledSearchProgression) {
         if (final_parent_chunk) {
           // Every committed payload has now been copied into the flat
           // navigation stream. Release its ROB/scratch ownership before the
@@ -1280,7 +1282,7 @@ __device__ __forceinline__ void process_query(
           visited_cycles += clock64() - phase_started_cycles;
         }
       }
-      if constexpr (EnableAsfe) {
+      if constexpr (EnableDecoupledSearchProgression) {
         if (threadIdx.x == 0 && candidate_count != 0) {
           // All speculative/critical graph dependencies have been reconciled
           // and every mandatory miss has completed before this point.
@@ -1325,8 +1327,8 @@ __device__ __forceinline__ void process_query(
       if (graph_failed != 0) break;
       u64* candidate_input_handles = navigation_handles;
       f32* candidate_input_distances = navigation_distances;
-      const bool asfe_stable_run =
-        EnableAsfe &&
+      const bool decoupled_co_rank =
+        EnableDecoupledSearchProgression &&
         blockDim.x == kApproximateSortThreadsCompact &&
         params.beam_merge_policy ==
           static_cast<u32>(BeamMergePolicy::stable_run);
@@ -1393,7 +1395,7 @@ __device__ __forceinline__ void process_query(
         __syncthreads();
       }
       const bool exact_frontier_issue_enabled =
-        asfe_stable_run && final_parent_chunk &&
+        decoupled_co_rank && final_parent_chunk &&
         expansions + selected_count < params.max_expansions;
       if (exact_frontier_issue_enabled) {
         const u32 remaining_search_budget =
@@ -1680,7 +1682,7 @@ __device__ __forceinline__ void process_query(
         }
         __syncthreads();
       } else {
-        if (asfe_stable_run) {
+        if (decoupled_co_rank) {
           if (stable_runs_prepared_before_issue == 0) {
             prepare_approximate_stable_runs(
               candidate_input_handles, candidate_input_distances,
@@ -1744,7 +1746,7 @@ __device__ __forceinline__ void process_query(
       __syncthreads();
       __syncthreads();
     }
-    if constexpr (EnableAsfe) {
+    if constexpr (EnableDecoupledSearchProgression) {
       // The complete Stable-Run publication above is the only authority for
       // traversal state.  Once its remaining unexpanded frontier fits in one
       // Commit wave, the following epoch is the earliest observable terminal
@@ -1781,7 +1783,7 @@ __device__ __forceinline__ void process_query(
     }
     if (graph_failed != 0) {
       __shared__ u64 failed_speculative_wait_before;
-      if constexpr (EnableAsfe) {
+      if constexpr (EnableDecoupledSearchProgression) {
         if (threadIdx.x == 0) {
           failed_speculative_wait_before = speculative_wait_cycles;
         }
@@ -1844,7 +1846,7 @@ __device__ __forceinline__ void process_query(
           completion, dynamic_graph_telemetry,
           critical_graph_reads + speculative_graph_reads,
           params.graph_read_policy);
-        set_frontier_completion<EnableAsfe>(
+        set_frontier_completion<EnableDecoupledSearchProgression>(
           completion, logical_expansions, critical_graph_reads,
           critical_graph_bytes, speculative_graph_reads,
           speculative_graph_bytes, speculative_arrived,
@@ -1860,7 +1862,7 @@ __device__ __forceinline__ void process_query(
           core_prefetch_promoted, core_prefetch_stale,
           core_prefetch_queue_rejects, core_prefetch_waves,
           core_ready_waves);
-        set_frontier_certificate_completion<EnableAsfe>(
+        set_frontier_certificate_completion<EnableDecoupledSearchProgression>(
           completion, frontier_reusable_certificates,
           frontier_streamed_candidate_runs, ordered_score_batches,
           ordered_score_candidates, frontier_reusable_prefix_ranks,
@@ -1886,7 +1888,7 @@ __device__ __forceinline__ void process_query(
           dynamic_code_cache_lookup_probes,
           dynamic_code_cache_max_lookup_probes);
         set_beam_merge_completion(completion, beam_merge_breakdown);
-        set_terminal_exact_cache_completion<EnableAsfe>(
+        set_terminal_exact_cache_completion<EnableDecoupledSearchProgression>(
           completion, terminal_exact_cache);
         set_query_trace_completion(params, query_slot, completion);
         device_ring_push(params.completions, completion);
@@ -1894,7 +1896,7 @@ __device__ __forceinline__ void process_query(
       __syncthreads();
       return;
     }
-    if constexpr (EnableAsfe) {
+    if constexpr (EnableDecoupledSearchProgression) {
       for (u32 slot = threadIdx.x; slot < kPersistentFrontierRobCapacity;
            slot += blockDim.x) {
         if (frontier_rob[slot].state ==
@@ -1915,7 +1917,7 @@ __device__ __forceinline__ void process_query(
   // reuse; otherwise a late DMA could overwrite the next query's scratch.
   __shared__ u32 final_speculative_drain_failed;
   __shared__ u64 final_speculative_wait_before;
-  if constexpr (EnableAsfe) {
+  if constexpr (EnableDecoupledSearchProgression) {
     if (threadIdx.x == 0) {
       final_speculative_drain_failed = 0;
       final_speculative_wait_before = speculative_wait_cycles;
@@ -1996,7 +1998,7 @@ __device__ __forceinline__ void process_query(
   }
   __syncthreads();
   if (final_speculative_drain_failed != 0) {
-    if constexpr (EnableAsfe) {
+    if constexpr (EnableDecoupledSearchProgression) {
       // Preserve the same query-slot lifetime rule on this second exceptional
       // exit.  Without the drain, an admitted terminal exact train can write
       // into a later query generation after this completion is observed.
@@ -2027,7 +2029,7 @@ __device__ __forceinline__ void process_query(
           completion, dynamic_graph_telemetry,
           critical_graph_reads + speculative_graph_reads,
           params.graph_read_policy);
-      set_frontier_completion<EnableAsfe>(
+      set_frontier_completion<EnableDecoupledSearchProgression>(
         completion, logical_expansions, critical_graph_reads,
         critical_graph_bytes, speculative_graph_reads,
         speculative_graph_bytes, speculative_arrived,
@@ -2043,7 +2045,7 @@ __device__ __forceinline__ void process_query(
         core_prefetch_promoted, core_prefetch_stale,
         core_prefetch_queue_rejects, core_prefetch_waves,
         core_ready_waves);
-      set_frontier_certificate_completion<EnableAsfe>(
+      set_frontier_certificate_completion<EnableDecoupledSearchProgression>(
         completion, frontier_reusable_certificates,
         frontier_streamed_candidate_runs, ordered_score_batches,
         ordered_score_candidates, frontier_reusable_prefix_ranks,
@@ -2052,7 +2054,7 @@ __device__ __forceinline__ void process_query(
         ooo_bypassed_parents,
         frontier_certificate_rejects);
       completion.graph_rounds = total_graph_rounds;
-      set_terminal_exact_cache_completion<EnableAsfe>(
+      set_terminal_exact_cache_completion<EnableDecoupledSearchProgression>(
         completion, terminal_exact_cache);
       set_query_trace_completion(params, query_slot, completion);
       device_ring_push(params.completions, completion);
@@ -2108,7 +2110,7 @@ __device__ __forceinline__ void process_query(
   }
   __syncthreads();
   bool exact_fetch_succeeded = false;
-  if constexpr (EnableAsfe) {
+  if constexpr (EnableDecoupledSearchProgression) {
     exact_fetch_succeeded = exactify_into_beam_with_terminal_cache(
       params, descriptor, query, rerank_handles, rerank_ids,
       rerank_distances, rerank_count, beam_handles, beam_ids,
@@ -2136,7 +2138,7 @@ __device__ __forceinline__ void process_query(
     exact_phase_cycles += clock64() - phase_started_cycles;
   }
   __syncthreads();
-  if constexpr (EnableAsfe) {
+  if constexpr (EnableDecoupledSearchProgression) {
     // Completion publication is the query-slot reuse boundary. Keep this
     // final idempotent guard even though the terminal-aware exactifier drains
     // its train internally: it makes both the success and exact-error exits
@@ -2211,7 +2213,7 @@ __device__ __forceinline__ void process_query(
           completion, dynamic_graph_telemetry,
           critical_graph_reads + speculative_graph_reads,
           params.graph_read_policy);
-      set_frontier_completion<EnableAsfe>(
+      set_frontier_completion<EnableDecoupledSearchProgression>(
         completion, logical_expansions, critical_graph_reads,
         critical_graph_bytes, speculative_graph_reads,
         speculative_graph_bytes, speculative_arrived,
@@ -2227,7 +2229,7 @@ __device__ __forceinline__ void process_query(
         core_prefetch_promoted, core_prefetch_stale,
         core_prefetch_queue_rejects, core_prefetch_waves,
         core_ready_waves);
-      set_frontier_certificate_completion<EnableAsfe>(
+      set_frontier_certificate_completion<EnableDecoupledSearchProgression>(
         completion, frontier_reusable_certificates,
         frontier_streamed_candidate_runs, ordered_score_batches,
         ordered_score_candidates, frontier_reusable_prefix_ranks,
@@ -2253,7 +2255,7 @@ __device__ __forceinline__ void process_query(
           dynamic_code_cache_lookup_probes,
           dynamic_code_cache_max_lookup_probes);
       set_beam_merge_completion(completion, beam_merge_breakdown);
-      set_terminal_exact_cache_completion<EnableAsfe>(
+      set_terminal_exact_cache_completion<EnableDecoupledSearchProgression>(
         completion, terminal_exact_cache);
       if (exact_fetch_succeeded) {
         completion.result_count =
@@ -2323,7 +2325,7 @@ __device__ __forceinline__ void process_query(
           completion, dynamic_graph_telemetry,
           critical_graph_reads + speculative_graph_reads,
           params.graph_read_policy);
-    set_frontier_completion<EnableAsfe>(
+    set_frontier_completion<EnableDecoupledSearchProgression>(
       completion, logical_expansions, critical_graph_reads,
       critical_graph_bytes, speculative_graph_reads,
       speculative_graph_bytes, speculative_arrived,
@@ -2339,7 +2341,7 @@ __device__ __forceinline__ void process_query(
       core_prefetch_promoted, core_prefetch_stale,
       core_prefetch_queue_rejects, core_prefetch_waves,
       core_ready_waves);
-    set_frontier_certificate_completion<EnableAsfe>(
+    set_frontier_certificate_completion<EnableDecoupledSearchProgression>(
       completion, frontier_reusable_certificates,
       frontier_streamed_candidate_runs, ordered_score_batches,
       ordered_score_candidates, frontier_reusable_prefix_ranks,
@@ -2347,7 +2349,7 @@ __device__ __forceinline__ void process_query(
       frontier_reusable_issued_certificates,
       ooo_bypassed_parents,
       frontier_certificate_rejects);
-    set_terminal_exact_cache_completion<EnableAsfe>(
+    set_terminal_exact_cache_completion<EnableDecoupledSearchProgression>(
       completion, terminal_exact_cache);
     completion.graph_rounds = total_graph_rounds;
     completion.exact_vectors = total_exact_reads;

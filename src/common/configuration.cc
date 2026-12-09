@@ -27,6 +27,12 @@ namespace configuration {
       normalize_mode(gpu_rdma_search_progression_mode);
     gpu_query_beam_merge_policy =
       normalize_mode(gpu_query_beam_merge_policy);
+    if (gpu_query_graph_read_policy == "live-extent") {
+      gpu_query_graph_read_policy = "class-guided";
+    }
+    if (gpu_query_beam_merge_policy == "stable-run") {
+      gpu_query_beam_merge_policy = "co-rank";
+    }
     query_rdma_trace_mode = normalize_mode(query_rdma_trace_mode);
     storage_owner_update_completion_mode =
       normalize_mode(storage_owner_update_completion_mode);
@@ -104,7 +110,7 @@ namespace configuration {
 
     // C2 owns adaptive graph transfer and its bootstrap hints.
     dynamic_graph_access_mode = c2_enabled ? "adaptive" : "fixed";
-    gpu_query_graph_read_policy = c2_enabled ? "live-extent" : "fixed";
+    gpu_query_graph_read_policy = c2_enabled ? "class-guided" : "fixed";
     gpu_dynamic_graph_extent = c2_enabled;
     gpu_dynamic_graph_extent_hints = c2_enabled;
 
@@ -112,7 +118,7 @@ namespace configuration {
     if (!read_option("--gpu-graph-commit-width")) gpu_graph_commit_width = 16;
     gpu_rdma_search_progression_mode = c3_enabled ? "decoupled" : "manual";
     gpu_exact_frontier_early_issue = c3_enabled;
-    gpu_query_beam_merge_policy = c3_enabled ? "stable-run" : "legacy";
+    gpu_query_beam_merge_policy = c3_enabled ? "co-rank" : "legacy";
     gpu_graph_issue_width = c3_enabled ? 32 : gpu_graph_commit_width;
     gpu_terminal_exact_prefetch = false;
   }
@@ -155,7 +161,7 @@ namespace configuration {
                    dynamic_graph_access_mode != (c2_on ? "adaptive" : "fixed")) ||
         overridden("--gpu-query-graph-read-policy",
                    gpu_query_graph_read_policy !=
-                     (c2_on ? "live-extent" : "fixed")) ||
+                     (c2_on ? "class-guided" : "fixed")) ||
         overridden("--gpu-dynamic-graph-extent",
                    gpu_dynamic_graph_extent != c2_on) ||
         overridden("--gpu-dynamic-graph-extent-hints",
@@ -171,7 +177,7 @@ namespace configuration {
                    gpu_exact_frontier_early_issue != c3_on) ||
         overridden("--gpu-query-beam-merge-policy",
                    gpu_query_beam_merge_policy !=
-                     (c3_on ? "stable-run" : "legacy")) ||
+                     (c3_on ? "co-rank" : "legacy")) ||
         overridden("--gpu-graph-issue-width",
                    gpu_graph_issue_width !=
                      (c3_on ? 32 : gpu_graph_commit_width)) ||
@@ -203,7 +209,7 @@ namespace configuration {
       gpu_dynamic_graph_extent = false;
     } else if (c2 != "custom" && dynamic_graph_access_mode == "adaptive") {
       if (graph_read_policy_explicit &&
-          gpu_query_graph_read_policy != "live-extent") {
+          gpu_query_graph_read_policy != "class-guided") {
         record_feature_bundle_conflict(
           "--gpu-dynamic-graph-access-mode=adaptive conflicts with "
           "--gpu-query-graph-read-policy");
@@ -213,7 +219,7 @@ namespace configuration {
           "--gpu-dynamic-graph-access-mode=adaptive conflicts with "
           "--gpu-dynamic-graph-extent=false");
       }
-      gpu_query_graph_read_policy = "live-extent";
+      gpu_query_graph_read_policy = "class-guided";
       gpu_dynamic_graph_extent = true;
     }
 
@@ -256,7 +262,7 @@ namespace configuration {
             "issue width greater than the commit width");
         }
         if (beam_merge_policy_explicit &&
-            gpu_query_beam_merge_policy != "stable-run") {
+            gpu_query_beam_merge_policy != "co-rank") {
           record_feature_bundle_conflict(
             "--gpu-rdma-search-progression-mode=decoupled conflicts with "
             "--gpu-query-beam-merge-policy");
@@ -268,7 +274,7 @@ namespace configuration {
             "--gpu-rdma-search-progression-mode=decoupled conflicts with "
             "--gpu-exact-frontier-early-issue=false");
         }
-        gpu_query_beam_merge_policy = "stable-run";
+        gpu_query_beam_merge_policy = "co-rank";
         gpu_exact_frontier_early_issue = true;
       }
     }
@@ -408,12 +414,12 @@ namespace configuration {
       ("gpu-query-graph-read-policy",
        po::value<str>(&gpu_query_graph_read_policy)
          ->default_value(gpu_query_graph_read_policy),
-       "GPU graph-record transfer policy: fixed, header-neighbor, or live-extent.")
+       "GPU graph-record transfer policy: fixed, header-neighbor, or class-guided.")
       ("gpu-dynamic-graph-extent",
        po::value<bool>(&gpu_dynamic_graph_extent)
          ->default_value(gpu_dynamic_graph_extent),
        "Use dynamic PQ tags as quantized-extent bootstrap hints when "
-       "live-extent graph reads are enabled.")
+       "class-guided graph reads are enabled.")
       ("gpu-dynamic-graph-extent-hints",
        po::value<bool>(&gpu_dynamic_graph_extent_hints)
          ->default_value(gpu_dynamic_graph_extent_hints),
@@ -436,7 +442,7 @@ namespace configuration {
       ("gpu-query-beam-merge-policy",
        po::value<str>(&gpu_query_beam_merge_policy)
          ->default_value(gpu_query_beam_merge_policy),
-       "GPU query Beam merge policy: legacy or stable-run.")
+       "GPU query Beam merge policy: legacy or co-rank.")
       ("query-rdma-trace-mode",
        po::value<str>(&query_rdma_trace_mode)->default_value(query_rdma_trace_mode),
        "Shard-batch RDMA trace mode: off, sampled, or full.")
@@ -475,7 +481,7 @@ namespace configuration {
        "Maximum unified persistent CTAs per GPU SM; hardware occupancy may be lower.")
       ("gpu-device-stack-bytes",
        po::value<u32>(&gpu_device_stack_bytes)->default_value(gpu_device_stack_bytes),
-       "Minimum per-thread CUDA stack for the ASFE persistent kernel.")
+       "Minimum per-thread CUDA stack for the decoupled-search-progression persistent kernel.")
       ("enable-updates",
        po::value<bool>(&enable_updates)->default_value(enable_updates),
        "Enable compute-side insert, upsert, and erase submission.")
@@ -506,6 +512,16 @@ namespace configuration {
          ->default_value(storage_owner_stage2_initial_delay_ms),
        "Diagnostic minimum descriptor age before Stage2 admission; zero "
        "disables the gate.")
+      ("storage-owner-stage2-start-paused",
+       po::value<bool>(&storage_owner_stage2_start_paused)
+         ->default_value(storage_owner_stage2_start_paused),
+       "Start with Stage2 admission paused while Stage1 remains available; "
+       "SIGUSR2 resumes background maintenance.")
+      ("storage-owner-stage2-disabled",
+       po::value<bool>(&storage_owner_stage2_disabled)
+         ->default_value(storage_owner_stage2_disabled),
+       "Diagnostic Stage1-only mode: acknowledge Stage1 publication without "
+       "queueing or executing Stage2 maintenance.")
       ("storage-owner-stage2-score-many",
        po::value<bool>(&storage_owner_stage2_score_many)
          ->default_value(storage_owner_stage2_score_many),
@@ -683,9 +699,9 @@ namespace configuration {
     }
     if (gpu_query_graph_read_policy != "fixed" &&
         gpu_query_graph_read_policy != "header-neighbor" &&
-        gpu_query_graph_read_policy != "live-extent") {
+        gpu_query_graph_read_policy != "class-guided") {
       fail("--gpu-query-graph-read-policy must be fixed, header-neighbor, "
-           "or live-extent");
+           "or class-guided");
     }
     if (gpu_rdma_search_progression_mode != "manual" &&
         gpu_rdma_search_progression_mode != "coupled" &&
@@ -699,8 +715,8 @@ namespace configuration {
            std::to_string(kMaxPersistentTraversalBeam));
     }
     if (gpu_query_beam_merge_policy != "legacy" &&
-        gpu_query_beam_merge_policy != "stable-run") {
-      fail("--gpu-query-beam-merge-policy must be legacy or stable-run");
+        gpu_query_beam_merge_policy != "co-rank") {
+      fail("--gpu-query-beam-merge-policy must be legacy or co-rank");
     }
     if (gpu_rdma_search_progression_mode == "decoupled" &&
         gpu_graph_issue_width <= gpu_graph_commit_width) {
@@ -895,6 +911,10 @@ std::ostream& operator<<(
       output << std::setw(width) << "storage stage2 maintenance: "
              << config.storage_owner_maintenance_workers << " workers, backlog "
              << config.storage_owner_maintenance_queue_depth << '\n';
+      output << std::setw(width) << "storage Stage2 start paused: "
+             << config.storage_owner_stage2_start_paused << '\n';
+      output << std::setw(width) << "storage Stage2 disabled: "
+             << config.storage_owner_stage2_disabled << '\n';
       output << std::setw(width) << "storage Stage2 max retry ms: "
              << config.storage_owner_stage2_max_retry_ms << '\n';
       output << std::setw(width) << "Stage2 budget backlog low/high: "

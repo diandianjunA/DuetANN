@@ -436,7 +436,8 @@ bool HostOrchestratedSearchEngine::Impl::wait_for_maintenance(
     std::span<const u64> target_sequences,
     std::chrono::milliseconds timeout,
     std::vector<u64>* durable_sequences,
-    std::vector<u64>* effective_target_sequences) {
+    std::vector<u64>* effective_target_sequences,
+    bool follow_new_reservations) {
   if (target_sequences.size() != index.shards.size()) {
     throw std::invalid_argument(
       "maintenance target count does not match storage shard count");
@@ -463,12 +464,14 @@ bool HostOrchestratedSearchEngine::Impl::wait_for_maintenance(
     for (size_t shard = 0; shard < controls.size(); ++shard) {
       observed[shard] = controls[shard].durable_maintenance_sequence;
       next[shard] = controls[shard].next_maintenance_sequence;
-      const auto latest_targets = maintenance_fence::capture_targets(
-        std::span<const u64>{targets}.first(shard + 1),
-        std::span<const u64>{next}.first(shard + 1));
-      targets[shard] = latest_targets[shard];
+      if (follow_new_reservations) {
+        const auto latest_targets = maintenance_fence::capture_targets(
+          std::span<const u64>{targets}.first(shard + 1),
+          std::span<const u64>{next}.first(shard + 1));
+        targets[shard] = latest_targets[shard];
+      }
       complete = complete && observed[shard] >= targets[shard] &&
-        observed[shard] >= next[shard] - 1;
+        (!follow_new_reservations || observed[shard] >= next[shard] - 1);
     }
     if (effective_target_sequences != nullptr) {
       *effective_target_sequences = targets;

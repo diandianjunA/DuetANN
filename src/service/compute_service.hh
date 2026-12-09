@@ -73,6 +73,10 @@ public:
     std::chrono::milliseconds timeout,
     vec<u64>* target_sequences = nullptr,
     vec<u64>* durable_sequences = nullptr);
+  bool wait_for_storage_maintenance_prefix(
+    std::chrono::milliseconds timeout,
+    vec<u64>* target_sequences = nullptr,
+    vec<u64>* durable_sequences = nullptr);
   vec<node_t> search(const vec<element_t>& query, u32 k);
   vec<node_t> search_raw(VectorDType query_dtype, const byte_t* query_data, u32 dim, u32 k);
   Status status() const;

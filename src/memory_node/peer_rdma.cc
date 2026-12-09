@@ -66,6 +66,7 @@ std::pair<uintptr_t, uintptr_t> checked_local_read_range(
 
 void MemoryNode::setup_storage_peers(Configuration& config) {
   if (num_storage_nodes_ <= 1) {
+    setup_peer_rpc_runtime(config);
     return;
   }
 

@@ -286,9 +286,9 @@ void test_recall_and_report_formatting() {
     {"workload", "query"},
     {"gpu_graph_commit_width", 16},
     {"gpu_graph_issue_width", 32},
-    {"gpu_query_graph_read_policy", "live-extent"},
+    {"gpu_query_graph_read_policy", "class-guided"},
     {"gpu_dynamic_graph_extent", true},
-    {"gpu_query_beam_merge_policy", "stable-run"},
+    {"gpu_query_beam_merge_policy", "co-rank"},
     {"recall_query", {{"source", "recall.u8bin"}, {"rows", 1000}}},
     {"performance_query", {
       {"source", "performance.u8bin"},
@@ -353,12 +353,12 @@ void test_recall_and_report_formatting() {
   assert(formatted.text.find(
            "graph home RPC: batches/items/avg_items=10/80/8") !=
          std::string::npos);
-  assert(formatted.text.find("GPU Beam merge policy: stable-run") !=
+  assert(formatted.text.find("GPU Beam merge policy: co-rank") !=
          std::string::npos);
   assert(formatted.text.find("GPU graph commit/issue width: 16/32") !=
          std::string::npos);
   assert(formatted.text.find(
-           "GPU graph read/dynamic extent: live-extent/1") !=
+           "GPU graph read/dynamic extent: class-guided/1") !=
          std::string::npos);
   assert(formatted.text.find(
            "GPU Beam merge total/prepare/sort/materialize us:") !=

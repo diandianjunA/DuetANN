@@ -177,7 +177,8 @@ __device__ i32 direct_fetch_batch(
   u64* owner_completion_timestamp_ns = nullptr,
   const u32* request_bytes = nullptr,
   DirectBatchPriority priority = DirectBatchPriority::critical,
-  bool nonblocking_enqueue = false, u32 prepared_matching = UINT32_MAX) {
+  bool nonblocking_enqueue = false, u32 prepared_matching = UINT32_MAX,
+  bool graph_publication_tail = false) {
 #ifdef DUETANN_HAVE_GPUNETIO
   if (request_shards == nullptr || remote_offsets == nullptr ||
       request_count == 0 || request_count > UINT16_MAX || bytes == 0 ||
@@ -214,6 +215,11 @@ __device__ i32 direct_fetch_batch(
     priority == DirectBatchPriority::speculative
       ? params.direct_speculative_batch_queues
       : params.direct_batch_queues;
+  if (graph_publication_tail &&
+      (local_iova_offsets == nullptr || params.graph_scratch == nullptr ||
+       selected_queues == nullptr || owner_completion == nullptr)) {
+    return -EINVAL;
+  }
   if (priority == DirectBatchPriority::speculative &&
       selected_queues == nullptr) {
     if (owner_completion_timestamp_ns != nullptr) {
@@ -262,6 +268,10 @@ __device__ i32 direct_fetch_batch(
       .memory_node = static_cast<u16>(memory_node),
       .bytes = bytes,
       .priority = static_cast<u8>(priority),
+      .flags = static_cast<u8>(graph_publication_tail
+        ? kDirectBatchFlagGraphPublicationTail : 0),
+      .critical_request_count = static_cast<u16>(graph_publication_tail
+        ? request_count : 0),
     };
     // Announce before attempting the bounded enqueue. This also covers an
     // owner that stopped before dequeueing enough entries to free a ring slot.
@@ -411,8 +421,52 @@ __device__ i32 direct_fetch_batch(
   (void)priority;
   (void)nonblocking_enqueue;
   (void)prepared_matching;
+  (void)graph_publication_tail;
   return -ENOTSUP;
 #endif
+}
+
+__device__ i32 direct_fetch_graph_split_batch(
+  const PersistentKernelParams& params, u32 memory_node,
+  const u32* request_shards, const u64* remote_offsets, u32 request_count,
+  u32 critical_request_count, u32 bytes, u32 lane,
+  const u64* local_iova_offsets, i32* critical_completion,
+  u64* critical_completion_timestamp_ns, i32* speculative_completion,
+  u64* speculative_completion_timestamp_ns, const u32* request_bytes) {
+  if (critical_request_count == 0 || critical_request_count > request_count) {
+    return -EINVAL;
+  }
+  const i32 critical_status = direct_fetch_batch(
+    params, memory_node, request_shards, remote_offsets, critical_request_count,
+    params.graph_scratch, kPersistentGraphReadBytes, bytes, lane,
+    local_iova_offsets, critical_completion, true, nullptr,
+    critical_completion_timestamp_ns, request_bytes,
+    DirectBatchPriority::critical, false, UINT32_MAX, true);
+  if (critical_status != 0 && critical_status != -EINPROGRESS) {
+    if (speculative_completion_timestamp_ns != nullptr) {
+      *speculative_completion_timestamp_ns = 0;
+    }
+    if (speculative_completion != nullptr) {
+      atomicExch(speculative_completion, -EAGAIN);
+    }
+    return critical_status;
+  }
+  if (request_count == critical_request_count) return critical_status;
+  const i32 speculative_status = direct_fetch_batch(
+    params, memory_node, request_shards + critical_request_count,
+    remote_offsets + critical_request_count,
+    request_count - critical_request_count, params.graph_scratch,
+    kPersistentGraphReadBytes, bytes, lane,
+    local_iova_offsets + critical_request_count, speculative_completion, true,
+    nullptr, speculative_completion_timestamp_ns,
+    request_bytes == nullptr ? nullptr : request_bytes + critical_request_count,
+    DirectBatchPriority::speculative, true, UINT32_MAX, true);
+  if (speculative_status != 0 && speculative_status != -EINPROGRESS &&
+      speculative_completion != nullptr &&
+      *reinterpret_cast<volatile i32*>(speculative_completion) != -EAGAIN) {
+    atomicExch(speculative_completion, speculative_status);
+  }
+  return critical_status == -EINPROGRESS ? -EINPROGRESS : speculative_status;
 }
 
 // Publish a critical prefix and speculative suffix with one query-side ring
@@ -438,7 +492,8 @@ __device__ i32 direct_fetch_split_batch(
   const bool mandatory_fenced_tail =
     exact_snapshot_tail || mixed_mandatory_tail;
   if (critical_request_count == 0 || critical_request_count > request_count ||
-      (descriptor_flags & ~kDirectBatchKnownFlags) != 0 ||
+      (descriptor_flags & (kDirectBatchFlagGraphPublicationTail |
+                           ~kDirectBatchKnownFlags)) != 0 ||
       (exact_snapshot_tail && mixed_mandatory_tail) ||
       (exact_snapshot_tail && request_count != 2u * critical_request_count) ||
       (mixed_mandatory_tail && request_count < 2u * critical_request_count) ||

@@ -135,6 +135,14 @@ void test_dynamic_pq_arena_mapping_and_incarnation_order() {
     7, demoted);
   assert(adaptation.adaptation ==
          vamana::graph_extent::Adaptation::demoted);
+  assert(gpu_search::dynamic_code_tag_extent_class(demoted) == 10);
+  adaptation = gpu_search::dynamic_code_arena_adapted_extent_state(
+    demoted, incarnation, 7, demoted);
+  assert(adaptation.adaptation == vamana::graph_extent::Adaptation::demoted);
+  assert(gpu_search::dynamic_code_tag_extent_class(demoted) == 9);
+  adaptation = gpu_search::dynamic_code_arena_adapted_extent_state(
+    demoted, incarnation, 7, demoted);
+  assert(adaptation.adaptation == vamana::graph_extent::Adaptation::demoted);
   assert(gpu_search::dynamic_code_tag_extent_class(demoted) == 8);
   adaptation = gpu_search::dynamic_code_arena_adapted_extent_state(
     demoted, incarnation, 7, demoted);
@@ -496,6 +504,19 @@ void test_graph_publication_in_progress_is_retryable_not_corrupt() {
   assert(validation::classify_zero_extended_snapshot(
            record.data(), 24, record.size(), graph_degree, graph_capacity, 12) ==
          validation::SnapshotState::valid);
+
+  std::array<byte_t, sizeof(u32)> post_read_version{};
+  std::memcpy(post_read_version.data(),
+              record.data() + validation::kGraphPublicationVersionOffset,
+              post_read_version.size());
+  assert(validation::graph_publication_stable_across_read(
+    record.data(), post_read_version.data()));
+  post_read_version[0] = 3;
+  assert(!validation::graph_publication_stable_across_read(
+    record.data(), post_read_version.data()));
+  post_read_version[0] = 4;
+  assert(!validation::graph_publication_stable_across_read(
+    record.data(), post_read_version.data()));
 }
 
 void test_graph_live_extent_reconstructs_canonical_record() {
@@ -577,8 +598,13 @@ void test_graph_live_extent_reconstructs_canonical_record() {
     promoted_word, 1, 4, adapted_word);
   assert(extent_transition.adaptation ==
          vamana::graph_extent::Adaptation::demoted);
-  assert(validation::packed_graph_extent_class(adapted_word, 1) == 5);
+  assert(validation::packed_graph_extent_class(adapted_word, 1) == 7);
   assert(validation::packed_graph_extent_class(adapted_word, 0) == 3);
+  extent_transition = validation::adapted_graph_extent_word(
+    adapted_word, 1, 5, adapted_word);
+  assert(extent_transition.adaptation ==
+         vamana::graph_extent::Adaptation::demoted);
+  assert(validation::packed_graph_extent_class(adapted_word, 1) == 6);
   extent_transition = validation::adapted_graph_extent_word(
     adapted_word, 1, 5, adapted_word);
   assert(extent_transition.adaptation ==
@@ -644,7 +670,7 @@ void test_graph_live_extent_reconstructs_canonical_record() {
   reconstructed.fill(0xa5);
   std::memcpy(reconstructed.data(), authoritative.data(), extent_bytes);
   u32 required_bytes = 0;
-  assert(validation::required_live_extent_bytes(
+  assert(validation::required_class_guided_bytes(
     reconstructed.data(), extent_bytes, graph_degree, graph_capacity,
     required_bytes));
   assert(required_bytes == 16 + 49 * sizeof(u64));
@@ -704,7 +730,7 @@ void test_graph_live_extent_reconstructs_canonical_record() {
     validation::graph_extent_bytes_for_class(
       class_for(49) - 1, record_bytes, graph_capacity);
   assert(stale_extent_bytes < required_bytes);
-  assert(validation::required_live_extent_bytes(
+  assert(validation::required_class_guided_bytes(
     reconstructed.data(), stale_extent_bytes, graph_degree, graph_capacity,
     required_bytes));
   assert(required_bytes > stale_extent_bytes);
@@ -899,6 +925,37 @@ void test_exact_record_trailer_alignment() {
                 0u);
 }
 
+void test_graph_publication_trailer_layout() {
+  static_assert(gpu_search::direct_batch_mandatory_tail_flags_valid(
+    gpu_search::kDirectBatchFlagGraphPublicationTail));
+  static_assert(gpu_search::direct_batch_mandatory_tail_flags_valid(
+    gpu_search::kDirectBatchFlagMandatoryFencedTail));
+  static_assert(gpu_search::direct_batch_mandatory_tail_flags_valid(
+    gpu_search::kDirectBatchFlagMixedMandatoryFencedTail));
+  static_assert(!gpu_search::direct_batch_mandatory_tail_flags_valid(0));
+  static_assert(!gpu_search::direct_batch_mandatory_tail_flags_valid(
+    gpu_search::kDirectBatchFlagGraphPublicationTail |
+    gpu_search::kDirectBatchFlagMandatoryFencedTail));
+
+  constexpr u64 scratch = 1'000'000;
+  constexpr u32 stride = 2048;
+  constexpr u32 record_bytes = 784;
+  u64 remote = 0;
+  u64 local = 0;
+  assert(gpu_search::graph_publication_trailer_layout(
+    5000, scratch + 3 * stride, scratch, record_bytes, stride, remote, local));
+  assert(remote == 5012 && local == scratch + 3 * stride + record_bytes);
+
+  assert(gpu_search::graph_publication_trailer_layout(
+    5016, scratch + 3 * stride + 16, scratch, record_bytes, stride,
+    remote, local));
+  assert(remote == 5012 && local == scratch + 3 * stride + record_bytes);
+  assert(!gpu_search::graph_publication_trailer_layout(
+    5000, scratch - 1, scratch, record_bytes, stride, remote, local));
+  assert(!gpu_search::graph_publication_trailer_layout(
+    5000, scratch, scratch, stride - 3, stride, remote, local));
+}
+
 }  // namespace
 
 int main() {
@@ -907,6 +964,7 @@ int main() {
   test_dynamic_navigation_code_width_semantics();
   test_dynamic_navigation_code_torn_snapshot_detection();
   test_exact_record_trailer_alignment();
+  test_graph_publication_trailer_layout();
   test_supported_gpu_layout_limits();
   test_tagged_remote_pointer();
   test_graph_record_stale_incarnation_is_not_transport_failure();

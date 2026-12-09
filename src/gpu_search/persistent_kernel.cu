@@ -10,46 +10,46 @@ using namespace persistent_kernel_detail;
 
 namespace {
 
-template <u32 Threads, bool EnableAsfe, u32 PqSubquantizers>
+template <u32 Threads, bool EnableDecoupledSearchProgression, u32 PqSubquantizers>
 const void* persistent_search_kernel_address() {
   return reinterpret_cast<const void*>(
-    persistent_search_kernel<Threads, EnableAsfe, PqSubquantizers>);
+    persistent_search_kernel<Threads, EnableDecoupledSearchProgression, PqSubquantizers>);
 }
 
-template <u32 Threads, bool EnableAsfe>
+template <u32 Threads, bool EnableDecoupledSearchProgression>
 const void* select_persistent_search_kernel(u32 pq_subquantizers) {
   switch (persistent_pq_kernel_specialization(pq_subquantizers)) {
     case kPersistentPq20Subquantizers:
       return persistent_search_kernel_address<
-        Threads, EnableAsfe, kPersistentPq20Subquantizers>();
+        Threads, EnableDecoupledSearchProgression, kPersistentPq20Subquantizers>();
     case kPersistentPq25Subquantizers:
       return persistent_search_kernel_address<
-        Threads, EnableAsfe, kPersistentPq25Subquantizers>();
+        Threads, EnableDecoupledSearchProgression, kPersistentPq25Subquantizers>();
     case kPersistentPq32Subquantizers:
       return persistent_search_kernel_address<
-        Threads, EnableAsfe, kPersistentPq32Subquantizers>();
+        Threads, EnableDecoupledSearchProgression, kPersistentPq32Subquantizers>();
     case kPersistentPq64Subquantizers:
       return persistent_search_kernel_address<
-        Threads, EnableAsfe, kPersistentPq64Subquantizers>();
+        Threads, EnableDecoupledSearchProgression, kPersistentPq64Subquantizers>();
     case kPersistentPq128Subquantizers:
       return persistent_search_kernel_address<
-        Threads, EnableAsfe, kPersistentPq128Subquantizers>();
+        Threads, EnableDecoupledSearchProgression, kPersistentPq128Subquantizers>();
     case kPersistentPq256Subquantizers:
       return persistent_search_kernel_address<
-        Threads, EnableAsfe, kPersistentPq256Subquantizers>();
+        Threads, EnableDecoupledSearchProgression, kPersistentPq256Subquantizers>();
     default:
       return persistent_search_kernel_address<
-        Threads, EnableAsfe, kPersistentRuntimePqSubquantizers>();
+        Threads, EnableDecoupledSearchProgression, kPersistentRuntimePqSubquantizers>();
   }
 }
 
-template <u32 Threads, bool EnableAsfe>
+template <u32 Threads, bool EnableDecoupledSearchProgression>
 void launch_persistent_search_kernel(cudaStream_t stream,
                                      const PersistentKernelParams& params,
                                      u32 blocks) {
   using KernelEntry = void (*)(PersistentKernelParams);
   const auto kernel = reinterpret_cast<KernelEntry>(const_cast<void*>(
-    select_persistent_search_kernel<Threads, EnableAsfe>(
+    select_persistent_search_kernel<Threads, EnableDecoupledSearchProgression>(
       params.pq_subquantizers)));
   kernel<<<blocks, Threads, 0, stream>>>(params);
 }
@@ -57,7 +57,7 @@ void launch_persistent_search_kernel(cudaStream_t stream,
 }  // namespace
 
 PersistentKernelOccupancy inspect_persistent_search_kernel(u32 threads,
-                                                           bool enable_asfe,
+                                                           bool enable_decoupled_search_progression,
                                                            u32 pq_subquantizers) {
   if (threads != 128 && threads != 256) {
     throw std::invalid_argument(
@@ -67,13 +67,13 @@ PersistentKernelOccupancy inspect_persistent_search_kernel(u32 threads,
   const void* kernel = nullptr;
   if (threads == 128) {
     kernel =
-      enable_asfe
+      enable_decoupled_search_progression
         ? select_persistent_search_kernel<128, true>(pq_subquantizers)
         : select_persistent_search_kernel<128, false>(pq_subquantizers);
   } else {
 #if DUETANN_PERSISTENT_WIDE_SORT
     kernel =
-      enable_asfe
+      enable_decoupled_search_progression
         ? select_persistent_search_kernel<256, true>(pq_subquantizers)
         : select_persistent_search_kernel<256, false>(pq_subquantizers);
 #else

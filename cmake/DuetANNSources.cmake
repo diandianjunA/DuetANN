@@ -76,7 +76,9 @@ set(DUETANN_BREAKDOWN_SUPPORT_SOURCES
 
 set(DUETANN_BREAKDOWN_BENCHMARK_SOURCES
     tools/breakdown_benchmark/args.cc
+    tools/breakdown_benchmark/gpu_utilization_trace.cc
     tools/breakdown_benchmark/progress.cc
+    tools/breakdown_benchmark/two_stage_sampler.cc
     tools/breakdown_benchmark/workload.cc
 )
 

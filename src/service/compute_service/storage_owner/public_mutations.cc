@@ -292,3 +292,28 @@ bool ComputeService::wait_for_storage_maintenance(
   }
   return complete;
 }
+
+bool ComputeService::wait_for_storage_maintenance_prefix(
+    std::chrono::milliseconds timeout,
+    vec<u64>* target_sequences,
+    vec<u64>* durable_sequences) {
+  if (!config_.enable_updates || storage_maintenance_targets_ == nullptr) {
+    if (target_sequences != nullptr) target_sequences->clear();
+    if (durable_sequences != nullptr) durable_sequences->clear();
+    return true;
+  }
+  vec<u64> targets(num_servers_, 0);
+  for (u32 shard = 0; shard < num_servers_; ++shard) {
+    targets[shard] = storage_maintenance_targets_[shard].load(
+      std::memory_order_acquire);
+  }
+  vec<u64> effective_targets;
+  const bool complete = search_engine_ != nullptr &&
+    search_engine_->wait_for_maintenance(
+      span<const u64>{targets}, timeout, durable_sequences,
+      &effective_targets, false);
+  if (target_sequences != nullptr) {
+    *target_sequences = std::move(effective_targets);
+  }
+  return complete;
+}

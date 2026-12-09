@@ -471,7 +471,7 @@ struct StableMergePreparedState {
   u32 compact{};
   u32 origin_copied{};
   u32 prepared{};
-  // ASFE may publish only the exact authoritative prefix needed by the next
+  // Decoupled search progression may publish only the exact authoritative prefix needed by the next
   // Issue Frontier, then finish the Beam suffix while RDMA is in flight.
   u32 fused_tree_prepared{};
   // Number of exact ranks already evaluated at every internal level of the

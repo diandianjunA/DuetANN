@@ -55,10 +55,11 @@ bool PersistentSearchEngine::wait_for_maintenance(
     std::span<const u64> target_sequences,
     std::chrono::milliseconds timeout,
     std::vector<u64>* durable_sequences,
-    std::vector<u64>* effective_target_sequences) {
+    std::vector<u64>* effective_target_sequences,
+    bool follow_new_reservations) {
   return impl_->wait_for_maintenance(
     target_sequences, timeout, durable_sequences,
-    effective_target_sequences);
+    effective_target_sequences, follow_new_reservations);
 }
 
 std::vector<std::optional<maintenance_telemetry::Snapshot>>

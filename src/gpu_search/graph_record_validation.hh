@@ -40,9 +40,25 @@ DUETANN_GRAPH_RECORD_HD bool graph_publication_committed(std::uint32_t version) 
   return (version & 1u) == 0;
 }
 
+DUETANN_GRAPH_RECORD_HD bool graph_publication_stable_across_read(
+    const std::uint8_t* record, const std::uint8_t* post_read_version) {
+  if (record == nullptr || post_read_version == nullptr) return false;
+  const std::uint32_t before =
+    static_cast<std::uint32_t>(record[kGraphPublicationVersionOffset]) |
+    (static_cast<std::uint32_t>(record[kGraphPublicationVersionOffset + 1]) << 8) |
+    (static_cast<std::uint32_t>(record[kGraphPublicationVersionOffset + 2]) << 16) |
+    (static_cast<std::uint32_t>(record[kGraphPublicationVersionOffset + 3]) << 24);
+  const std::uint32_t after =
+    static_cast<std::uint32_t>(post_read_version[0]) |
+    (static_cast<std::uint32_t>(post_read_version[1]) << 8) |
+    (static_cast<std::uint32_t>(post_read_version[2]) << 16) |
+    (static_cast<std::uint32_t>(post_read_version[3]) << 24);
+  return before == after && graph_publication_committed(after);
+}
+
 DUETANN_GRAPH_RECORD_HD bool is_full_record_avoidance_hit(
-    bool live_extent, bool partial_read, SnapshotState snapshot) {
-  return live_extent && partial_read && snapshot == SnapshotState::valid;
+    bool class_guided, bool partial_read, SnapshotState snapshot) {
+  return class_guided && partial_read && snapshot == SnapshotState::valid;
 }
 
 DUETANN_GRAPH_RECORD_HD std::uint32_t full_record_avoidance_misses(
@@ -86,7 +102,7 @@ DUETANN_GRAPH_RECORD_HD std::uint32_t fnv1a_prime_power(
 //
 // Bytes 2 and 3 store the checksum and are excluded by the on-disk checksum
 // format. The generic skipped_suffix calculation also keeps the helper exact
-// for prefixes shorter than the graph header, although live-extent callers
+// for prefixes shorter than the graph header, although class-guided callers
 // always transfer at least the complete 16-byte header.
 DUETANN_GRAPH_RECORD_HD std::uint16_t checksum16_zero_extended_prefix(
     const std::uint8_t* data,
@@ -116,10 +132,10 @@ DUETANN_GRAPH_RECORD_HD std::uint32_t load_u32(
 }
 
 // Inspect only the fixed header. In particular, this helper is safe before a
-// live-extent reader has fetched the complete counted neighbor prefix. The
+// class-guided reader has fetched the complete counted neighbor prefix. The
 // returned byte count is exact (not class-rounded) and must fit inside the
 // transferred prefix before a reconstructed record may be accepted.
-DUETANN_GRAPH_RECORD_HD bool required_live_extent_bytes(
+DUETANN_GRAPH_RECORD_HD bool required_class_guided_bytes(
     const std::uint8_t* record,
     std::uint32_t available_bytes,
     std::uint32_t graph_degree,
@@ -224,7 +240,7 @@ DUETANN_GRAPH_RECORD_HD SnapshotState classify_snapshot(
       static_cast<std::uint16_t>(record[3]) << 8);
   std::uint32_t required_bytes = 0;
   const bool structurally_valid =
-    required_live_extent_bytes(
+    required_class_guided_bytes(
       record, record_bytes, graph_degree, graph_entry_capacity,
       required_bytes) &&
     required_bytes <= record_bytes &&
@@ -268,7 +284,7 @@ DUETANN_GRAPH_RECORD_HD SnapshotState classify_zero_extended_snapshot(
       static_cast<std::uint16_t>(record[3]) << 8);
   std::uint32_t required_bytes = 0;
   const bool structurally_valid =
-    required_live_extent_bytes(
+    required_class_guided_bytes(
       record, transferred_bytes, graph_degree, graph_entry_capacity,
       required_bytes) &&
     required_bytes <= transferred_bytes &&
@@ -297,7 +313,7 @@ DUETANN_GRAPH_RECORD_HD ReadAction decide_read_action(
 }
 
 // Optimistic partial attempts are outside the authoritative full-record
-// snapshot budget. `batch_attempt` is zero based. Live-Extent uses one
+// snapshot budget. `batch_attempt` is zero based. Class-guided reads use one
 // optimistic prefix; Header->Neighbor uses two before falling back after a
 // cross-read checksum conflict. Once an entry has upgraded to full, subtract
 // those partial attempts so it still receives the complete full-read budget.

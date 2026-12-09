@@ -132,7 +132,7 @@ void run_case(u32 beam_capacity) {
   }
   // Keep one expanded entry globally best.  This also verifies that the
   // merge preserves expansion state while selecting the best candidates
-  // whose original indices are in the stable-run path's second fold.
+  // whose original indices are in the co-rank path's second fold.
   beam_distances[0] = -1.0f;
   beam_expanded[0] = 1;
 
@@ -160,7 +160,7 @@ void run_case(u32 beam_capacity) {
       continue;
     }
     const std::string policy_name =
-      policy == BeamMergePolicy::legacy ? "legacy" : "stable-run";
+      policy == BeamMergePolicy::legacy ? "legacy" : "co-rank";
     copy_to_device(d_beam_handles, beam_handles);
     copy_to_device(d_beam_ids, beam_ids);
     copy_to_device(d_beam_distances, beam_distances);
@@ -215,7 +215,7 @@ int main() {
     check_cuda(cudaSetDevice(0), "cudaSetDevice");
     run_case(128);
     // Beam=256 exercises the register top-k reduction's wide reduction
-    // (stable-run policy; the legacy compact-final-256 variant joins in
+    // (co-rank policy; the legacy compact-final-256 variant joins in
     // legacy-enabled builds).
     run_case(256);
     return 0;

@@ -300,7 +300,7 @@ void HostOrchestratedSearchEngine::Impl::initialize() {
     (storage_region_bytes - publication_bytes) & ~u64{63};
 
   const bool consume_graph_extents =
-    config.gpu_query_graph_read_policy == "live-extent";
+    config.gpu_query_graph_read_policy == "class-guided";
   const bool validate_graph_extent_sidecar =
     config.gpu_dynamic_graph_extent_hints &&
     (consume_graph_extents || config.dynamic_graph_access_mode != "manual");
@@ -335,8 +335,10 @@ void HostOrchestratedSearchEngine::Impl::initialize() {
 
   route_snapshot_stride = aligned(publication_bytes);
   graph_scratch_offset = 0;
+  graph_scratch_stride = static_cast<u32>(aligned(
+    checked_sum({graph_entry_bytes, sizeof(u32)}, "host graph snapshot scratch")));
   dynamic_code_scratch_offset = aligned(checked_product(
-    config.gpu_graph_commit_width, graph_entry_bytes, "host graph scratch"));
+    config.gpu_graph_commit_width, graph_scratch_stride, "host graph scratch"));
   exact_scratch_offset = checked_sum(
     {dynamic_code_scratch_offset,
      aligned(checked_product(score_capacity, dynamic_code_record_stride,
@@ -767,9 +769,11 @@ std::optional<u32> HostOrchestratedSearchEngine::select_centroid_home(
 bool HostOrchestratedSearchEngine::wait_for_maintenance(
   std::span<const u64> target_sequences, std::chrono::milliseconds timeout,
   std::vector<u64>* durable_sequences,
-  std::vector<u64>* effective_target_sequences) {
+  std::vector<u64>* effective_target_sequences,
+  bool follow_new_reservations) {
   return impl_->wait_for_maintenance(
-    target_sequences, timeout, durable_sequences, effective_target_sequences);
+    target_sequences, timeout, durable_sequences, effective_target_sequences,
+    follow_new_reservations);
 }
 
 std::vector<std::optional<maintenance_telemetry::Snapshot>>

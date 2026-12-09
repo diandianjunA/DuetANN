@@ -545,7 +545,7 @@ int main(int argc, char** argv) {
   check_cuda("cudaStreamCreate", cudaStreamCreate(&stream));
 
   if (payload_sweep) {
-    std::cout << "GPUNetIO live-extent payload sweep: remote_regions="
+    std::cout << "GPUNetIO class-guided payload sweep: remote_regions="
               << view.remote_region_count
               << " qps_per_region=" << view.qps_per_node
               << " active_qps_min/max=" << payload_active_qps.front()
@@ -686,7 +686,7 @@ int main(int argc, char** argv) {
   // rejects its zero-valued request. Do not turn a successful payload sweep
   // into a false failure during teardown.
   if (payload_sweep) {
-    std::cout << "GPUNetIO live-extent payload sweep passed\n";
+    std::cout << "GPUNetIO class-guided payload sweep passed\n";
     return EXIT_SUCCESS;
   }
 

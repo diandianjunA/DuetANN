@@ -227,6 +227,12 @@ struct SourceContract {
   f64 alpha{};
 };
 
+u32 target_shard_count(const MetisRepartitionOptions &options,
+                       const SourceContract &source) {
+  return options.num_memory_nodes == 0 ? source.metadata.num_memory_nodes
+                                       : options.num_memory_nodes;
+}
+
 u64 checksum_stream(std::istream &input, u64 bytes) {
   vec<byte_t> buffer(kChecksumChunkBytes);
   u64 checksum = gpu_search::format::checksum64_initial();
@@ -729,7 +735,7 @@ json make_plan(const MetisRepartitionOptions &options,
       {"reuse_model", normalized_prefix(source.model_file)},
       {"navigation_model_checksum", source.model.checksum()},
       {"num_vectors", source.metadata.num_vectors},
-      {"num_memory_nodes", source.metadata.num_memory_nodes},
+      {"num_memory_nodes", target_shard_count(options, source)},
       {"dim", source.metadata.dim},
       {"R", source.metadata.R},
       {"vector_data_type", vector_dtype_name(source.metadata.vector_dtype)},
@@ -850,7 +856,7 @@ void remove_uncommitted_graph_artifacts(const filepath_t &prefix, u32 shards) {
 u64 estimate_target_bytes(const MetisRepartitionOptions &options,
                           const SourceContract &source) {
   const u64 nodes = source.metadata.num_vectors;
-  const u64 shards = source.metadata.num_memory_nodes;
+  const u64 shards = target_shard_count(options, source);
   u64 bytes =
       checked_multiply(nodes,
                        checked_add(source.metadata.node_size,
@@ -898,7 +904,7 @@ u64 estimate_target_bytes(const MetisRepartitionOptions &options,
     bytes = checked_add(bytes, static_cast<u64>(model_bytes),
                         "target model bytes overflow");
   }
-  return checked_add(bytes, bytes / 20, "target disk safety margin overflows");
+  return checked_add(bytes, bytes / 100, "target disk safety margin overflows");
 }
 
 u64 estimate_peak_memory_bytes(const SourceContract &source, bool include_metis) {
@@ -1141,8 +1147,11 @@ namespace {
 
 void validate_strategy_options(const MetisRepartitionOptions &options) {
   if (options.input_strategy != "balanced" && options.input_strategy != "bfs" &&
-      options.input_strategy != "kmeans") {
-    fail("--input-strategy must be one of balanced, bfs, kmeans");
+      options.input_strategy != "kmeans" && options.input_strategy != "metis") {
+    fail("--input-strategy must be one of balanced, bfs, kmeans, metis");
+  }
+  if (options.num_memory_nodes > RemotePtr::MEMORY_NODE_MASK + 1) {
+    fail("--memory-nodes exceeds the tagged RemotePtr shard limit");
   }
   if (options.output_strategy != "metis" &&
       options.output_strategy != "kmeans") {
@@ -1201,7 +1210,7 @@ repartition_schema16_index(const MetisRepartitionOptions &options) {
   const SourceContract source = load_source_contract(options);
   MetisRepartitionResult result{
       .node_count = source.metadata.num_vectors,
-      .shards = source.metadata.num_memory_nodes,
+      .shards = target_shard_count(options, source),
       .source_build_fingerprint = source.metadata.index_build_fingerprint,
       .metadata_file = metadata_path(options.output_prefix),
   };
@@ -1255,7 +1264,7 @@ repartition_schema16_index(const MetisRepartitionOptions &options) {
   } else {
     if (result.resumed) {
       remove_uncommitted_graph_artifacts(options.output_prefix,
-                                         source.metadata.num_memory_nodes);
+                                         target_shard_count(options, source));
     }
     require_fresh_output_prefix(options.output_prefix);
     preflight_target_resources(options, source);
@@ -1265,7 +1274,7 @@ repartition_schema16_index(const MetisRepartitionOptions &options) {
     VamanaBuildConfig target;
     target.data_path = loaded.dataset.source_file;
     target.output_prefix = options.output_prefix;
-    target.num_memory_nodes = source.metadata.num_memory_nodes;
+    target.num_memory_nodes = target_shard_count(options, source);
     target.threads = options.threads;
     target.R = source.metadata.R;
     target.beam_width = source.beam_width;

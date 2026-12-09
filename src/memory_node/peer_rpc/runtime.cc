@@ -5,9 +5,6 @@
 #include "memory_node/storage_owner_runtime/exact_update_contract.hh"
 
 void MemoryNode::setup_peer_rpc_runtime(const Configuration& config) {
-  if (!peer_context_ || num_storage_nodes_ <= 1) {
-    return;
-  }
   const bool synchronous_exact =
     config.synchronous_exact_updates_enabled();
   stage2_home_rpc_combining_ = !synchronous_exact &&
@@ -80,6 +77,9 @@ void MemoryNode::setup_peer_rpc_runtime(const Configuration& config) {
                 stage2_expand_score_response_bytes,
                 stage2_score_many_request_bytes,
                 stage2_score_many_response_bytes}));
+  if (!peer_context_ || num_storage_nodes_ <= 1) {
+    return;
+  }
   lib_assert(peer_rpc_runtime_.message_bytes <= std::numeric_limits<u32>::max(),
              "storage-owner peer RPC message is too large for verbs SGEs");
   const u32 remote_peer_count = num_storage_nodes_ - 1;

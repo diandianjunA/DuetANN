@@ -42,7 +42,7 @@ __device__ bool issue_narrow_frontier_graph_batch(
   u64* completion_timestamps =
     batch_completion_timestamps_ns +
     static_cast<size_t>(descriptor.query_slot) * params.num_shards;
-  const bool live_extent_enabled = request_bytes != nullptr;
+  const bool class_guided_enabled = request_bytes != nullptr;
 
   if (threadIdx.x < 32) {
     // One warp exclusively owns this query-local issue wave.  Accumulate all
@@ -125,7 +125,7 @@ __device__ bool issue_narrow_frontier_graph_batch(
     const bool valid_request = lane < slot_count && shard != UINT32_MAX;
     const u32 lane_bytes =
       valid_request
-        ? (live_extent_enabled ? request_bytes[lane] : params.graph_entry_bytes)
+        ? (class_guided_enabled ? request_bytes[lane] : params.graph_entry_bytes)
         : 0u;
     const u32 valid_mask = __ballot_sync(full_warp, valid_request);
     const u32 short_mask = __ballot_sync(
@@ -156,17 +156,18 @@ __device__ bool issue_narrow_frontier_graph_batch(
           (descriptor.query_slot + shard) % params.direct_qps_per_node,
           request_local_iovas, completion_statuses + shard, true, nullptr,
           completion_timestamps + shard,
-          live_extent_enabled ? request_bytes : nullptr, priority, true,
-          matching);
+          class_guided_enabled ? request_bytes : nullptr, priority, true,
+          matching, true);
         const bool admitted = status == 0 || status == -EINPROGRESS;
         if (admitted) {
           batch.issue_timestamp_ns[shard] = issue_timestamp_ns;
           admitted_batches = 1;
           admitted_reads = matching;
-          admitted_bytes = payload_bytes;
+          admitted_bytes = payload_bytes + sizeof(u32) * matching;
           admitted_short_reads = short_reads;
           admitted_full_reads = full_reads;
-          admitted_dynamic_bytes = dynamic_payload_bytes;
+          admitted_dynamic_bytes =
+            dynamic_payload_bytes + sizeof(u32) * dynamic_matching;
           admitted_dynamic_short_reads = dynamic_short_reads;
           admitted_dynamic_full_reads = dynamic_full_reads;
         } else {
@@ -314,7 +315,7 @@ __device__ bool issue_split_frontier_graph_batch(
   u64* tail_timestamps =
     tail_batch_completion_timestamps_ns +
     static_cast<size_t>(descriptor.query_slot) * params.num_shards;
-  const bool live_extent_enabled = request_bytes != nullptr;
+  const bool class_guided_enabled = request_bytes != nullptr;
 
   if (core_batch.active != 0 || tail_batch.active != 0 ||
       core_slot_count == 0 ||
@@ -404,7 +405,7 @@ __device__ bool issue_split_frontier_graph_batch(
     const bool valid_request = lane < request_count && shard != UINT32_MAX;
     const u32 lane_bytes =
       valid_request
-        ? (live_extent_enabled ? request_bytes[lane] : params.graph_entry_bytes)
+        ? (class_guided_enabled ? request_bytes[lane] : params.graph_entry_bytes)
         : 0u;
     const u32 valid_mask = __ballot_sync(full_warp, valid_request);
     const u32 core_mask =
@@ -455,32 +456,35 @@ __device__ bool issue_split_frontier_graph_batch(
         // after direct_fetch_split_batch() could therefore make completion
         // appear earlier than issue and underflow unsigned latency telemetry.
         const u64 issued_ns = global_time_ns();
-        const i32 issue_status = direct_fetch_split_batch(
+        const i32 issue_status = direct_fetch_graph_split_batch(
           params, shard, request_shards, request_offsets, request_count,
           core_slot_count, params.graph_entry_bytes,
           (descriptor.query_slot + shard) % params.direct_qps_per_node,
           request_local_iovas, core_statuses + shard, core_timestamps + shard,
           tail_statuses + shard, tail_timestamps + shard,
-          live_extent_enabled ? request_bytes : nullptr);
+          class_guided_enabled ? request_bytes : nullptr);
         const bool admitted = issue_status == 0 || issue_status == -EINPROGRESS;
         if (admitted) {
           if (core_matching != 0) {
             core_batch.issue_timestamp_ns[shard] = issued_ns;
             admitted_core_reads = core_matching;
-            admitted_core_bytes = core_payload_bytes;
+            admitted_core_bytes =
+              core_payload_bytes + sizeof(u32) * core_matching;
             admitted_core_batches = 1;
           }
           if (tail_matching != 0) {
             tail_batch.issue_timestamp_ns[shard] = issued_ns;
             admitted_tail_reads = tail_matching;
-            admitted_tail_bytes = tail_payload_bytes;
+            admitted_tail_bytes =
+              tail_payload_bytes + sizeof(u32) * tail_matching;
             admitted_tail_batches = 1;
           }
           admitted_short_reads = short_reads;
           admitted_full_reads = full_reads;
           admitted_dynamic_short_reads = dynamic_short_reads;
           admitted_dynamic_full_reads = dynamic_full_reads;
-          admitted_dynamic_bytes = dynamic_payload_bytes;
+          admitted_dynamic_bytes =
+            dynamic_payload_bytes + sizeof(u32) * dynamic_matching;
         } else {
           if (core_matching != 0) {
             core_statuses[shard] = issue_status;
@@ -666,7 +670,7 @@ __device__ bool issue_frontier_graph_batch(
   u64* completion_timestamps =
     batch_completion_timestamps_ns +
     static_cast<size_t>(descriptor.query_slot) * params.num_shards;
-  const bool live_extent_enabled = request_bytes != nullptr;
+  const bool class_guided_enabled = request_bytes != nullptr;
 
   if (threadIdx.x == 0) {
     batch.active = 0;
@@ -742,7 +746,7 @@ __device__ bool issue_frontier_graph_batch(
       if (request_shards[local] != shard) continue;
       ++matching;
       const u32 bytes =
-        live_extent_enabled ? request_bytes[local] : params.graph_entry_bytes;
+        class_guided_enabled ? request_bytes[local] : params.graph_entry_bytes;
       payload_bytes += bytes;
       if (bytes < params.graph_entry_bytes) {
         ++short_reads;
@@ -766,8 +770,8 @@ __device__ bool issue_frontier_graph_batch(
       (descriptor.query_slot + shard) % params.direct_qps_per_node,
       request_local_iovas, completion_statuses + shard, true, nullptr,
       completion_timestamps + shard,
-      live_extent_enabled ? request_bytes : nullptr, priority,
-      nonblocking_enqueue);
+      class_guided_enabled ? request_bytes : nullptr, priority,
+      nonblocking_enqueue, UINT32_MAX, true);
     const bool admitted = status == 0 || status == -EINPROGRESS;
     if (admitted) {
       batch.issue_timestamp_ns[shard] = issue_timestamp_ns;
@@ -778,13 +782,14 @@ __device__ bool issue_frontier_graph_batch(
       if (prefetch_reads != nullptr) {
         atomicAdd(prefetch_reads, matching);
       }
+      const u64 publication_bytes = sizeof(u32) * matching;
       atomicAdd(reinterpret_cast<unsigned long long*>(graph_read_bytes),
-                static_cast<unsigned long long>(payload_bytes));
+                static_cast<unsigned long long>(payload_bytes + publication_bytes));
       atomicAdd(reinterpret_cast<unsigned long long*>(speculative_graph_bytes),
-                static_cast<unsigned long long>(payload_bytes));
+                static_cast<unsigned long long>(payload_bytes + publication_bytes));
       if (prefetch_bytes != nullptr) {
         atomicAdd(reinterpret_cast<unsigned long long*>(prefetch_bytes),
-                  static_cast<unsigned long long>(payload_bytes));
+                  static_cast<unsigned long long>(payload_bytes + publication_bytes));
       }
       if (short_reads != 0) {
         atomicAdd(graph_live_extent_reads, short_reads);
@@ -792,9 +797,10 @@ __device__ bool issue_frontier_graph_batch(
       if (full_reads != 0) {
         atomicAdd(graph_full_record_reads, full_reads);
       }
-      add_dynamic_graph_read_telemetry(dynamic_telemetry, dynamic_short_reads,
-                                       dynamic_full_reads,
-                                       dynamic_payload_bytes);
+      add_dynamic_graph_read_telemetry(
+        dynamic_telemetry, dynamic_short_reads, dynamic_full_reads,
+        dynamic_payload_bytes +
+          sizeof(u32) * (dynamic_short_reads + dynamic_full_reads));
     } else if (status == -EAGAIN) {
       atomicAdd(&batch.rejected, matching);
       atomicAdd(speculative_queue_rejects, matching);
@@ -1372,7 +1378,7 @@ __device__ __noinline__ bool finish_query_tail_frontier_batch(
     bool local_admission_rejected = false;
     u64 local_wasted_bytes = 0;
     u64 local_rejected_bytes = 0;
-    u32 local_rejected_live_extent_reads = 0;
+    u32 local_rejected_class_guided_reads = 0;
     u32 local_rejected_full_record_reads = 0;
     u64 local_rejected_dynamic_bytes = 0;
     u32 local_rejected_dynamic_short_reads = 0;
@@ -1405,7 +1411,7 @@ __device__ __noinline__ bool finish_query_tail_frontier_batch(
       }
       if (local_admission_rejected) {
         local_rejected_bytes = entry.transfer_bytes;
-        local_rejected_live_extent_reads =
+        local_rejected_class_guided_reads =
           entry.transfer_bytes < params.graph_entry_bytes ? 1u : 0u;
         local_rejected_full_record_reads =
           entry.transfer_bytes < params.graph_entry_bytes ? 0u : 1u;
@@ -1433,8 +1439,8 @@ __device__ __noinline__ bool finish_query_tail_frontier_batch(
         __shfl_down_sync(full_warp, local_wasted_bytes, offset);
       local_rejected_bytes +=
         __shfl_down_sync(full_warp, local_rejected_bytes, offset);
-      local_rejected_live_extent_reads +=
-        __shfl_down_sync(full_warp, local_rejected_live_extent_reads, offset);
+      local_rejected_class_guided_reads +=
+        __shfl_down_sync(full_warp, local_rejected_class_guided_reads, offset);
       local_rejected_full_record_reads +=
         __shfl_down_sync(full_warp, local_rejected_full_record_reads, offset);
       local_rejected_dynamic_bytes +=
@@ -1450,8 +1456,8 @@ __device__ __noinline__ bool finish_query_tail_frontier_batch(
       *telemetry.wasted_bytes += local_wasted_bytes;
       telemetry.admission_correction->rejected_reads += __popc(rejected_mask);
       telemetry.admission_correction->rejected_bytes += local_rejected_bytes;
-      telemetry.admission_correction->rejected_live_extent_reads +=
-        local_rejected_live_extent_reads;
+      telemetry.admission_correction->rejected_class_guided_reads +=
+        local_rejected_class_guided_reads;
       telemetry.admission_correction->rejected_full_record_reads +=
         local_rejected_full_record_reads;
       // Split admission initially counts the complete core+tail descriptor.
@@ -1703,7 +1709,7 @@ __device__ u32 fetch_graph_records_batch(
       ? nullptr
       : params.graph_request_bytes +
           static_cast<size_t>(descriptor.query_slot) * kPersistentMaxPrefetch;
-  const bool live_extent_enabled = request_bytes != nullptr;
+  const bool class_guided_enabled = request_bytes != nullptr;
   const bool header_neighbor =
     params.graph_read_policy ==
     static_cast<u32>(GraphReadPolicy::header_neighbor);
@@ -1776,7 +1782,7 @@ __device__ u32 fetch_graph_records_batch(
           const u8* prior_header = graph_record_pointer(
             params, descriptor.query_slot, acquired_slots[index]);
           u32 required_bytes = 0;
-          if (graph_record_validation::required_live_extent_bytes(
+          if (graph_record_validation::required_class_guided_bytes(
                 prior_header, graph_record_validation::kGraphRecordHeaderBytes,
                 params.graph_degree, params.graph_entry_capacity,
                 required_bytes) &&
@@ -1821,13 +1827,12 @@ __device__ u32 fetch_graph_records_batch(
   }
 
   // A compact graph entry is updated in-place by stage2/reverse-edge workers.
-  // Its checksum is therefore an optimistic snapshot validator: a successful
-  // RDMA completion can still overlap a legal publication and contain a torn
-  // mix of the old and new entry. Storage CPU readers already retry this same
-  // condition. Re-read only invalid entries and reserve fail-stop for a record
-  // that remains invalid after the bounded snapshot attempts.
+  // The checksum validates its canonical contents, and a dependent four-byte
+  // publication-version read proves that the accepted version stayed even and
+  // unchanged across the record read. Re-read invalid entries and reserve
+  // fail-stop for a record that remains invalid after bounded attempts.
   constexpr u32 kFullGraphSnapshotAttempts = 3;
-  // Live-Extent needs at most one optimistic prefix plus the legacy three
+  // Class-guided reads needs at most one optimistic prefix plus the legacy three
   // full attempts. Header->Neighbor normally completes in two partial reads;
   // if they cross a mutation, preserve all three authoritative full attempts
   // after the two-read optimistic sequence instead of alternating forever.
@@ -1835,7 +1840,7 @@ __device__ u32 fetch_graph_records_batch(
   const u32 maximum_batch_attempts =
     header_neighbor
       ? kFullGraphSnapshotAttempts + kHeaderNeighborOptimisticAttempts
-      : live_extent_enabled ? kFullGraphSnapshotAttempts + 1u
+      : class_guided_enabled ? kFullGraphSnapshotAttempts + 1u
                             : kFullGraphSnapshotAttempts;
   for (u32 attempt = 0; attempt < maximum_batch_attempts; ++attempt) {
     if (threadIdx.x == 0) retry_pending = 0;
@@ -1888,14 +1893,14 @@ __device__ u32 fetch_graph_records_batch(
         if (request_shards[index] != shard) continue;
         ++matching;
         const u32 transfer_bytes =
-          live_extent_enabled ? request_bytes[index] : params.graph_entry_bytes;
+          class_guided_enabled ? request_bytes[index] : params.graph_entry_bytes;
         const bool full_record_read =
           transfer_bytes >= params.graph_entry_bytes;
         const GraphReadAdmissionAccounting admission =
           classify_graph_read_admission(remote_reads[index], full_record_read,
                                         attempt);
         retry_reads += admission.retry_reads;
-        if (live_extent_enabled) {
+        if (class_guided_enabled) {
           payload_bytes += transfer_bytes;
           minimum_bytes = min(minimum_bytes, transfer_bytes);
           maximum_bytes = max(maximum_bytes, transfer_bytes);
@@ -1917,7 +1922,7 @@ __device__ u32 fetch_graph_records_batch(
           }
         }
       }
-      if (!live_extent_enabled && matching != 0) {
+      if (!class_guided_enabled && matching != 0) {
         payload_bytes = matching * params.graph_entry_bytes;
         minimum_bytes = params.graph_entry_bytes;
         maximum_bytes = params.graph_entry_bytes;
@@ -1975,7 +1980,8 @@ __device__ u32 fetch_graph_records_batch(
         (descriptor.query_slot + shard) % params.direct_qps_per_node,
         request_local_iovas, owner_completion, true, nullptr,
         owner_completion_timestamp_ns,
-        live_extent_enabled ? request_bytes : nullptr);
+        class_guided_enabled ? request_bytes : nullptr,
+        DirectBatchPriority::critical, false, UINT32_MAX, true);
       // Account only work that completed synchronously or was successfully
       // admitted to an owner queue. Parameter/enqueue/transport failures that
       // return before admission did not issue the advertised graph payload.
@@ -1985,7 +1991,8 @@ __device__ u32 fetch_graph_records_batch(
         atomicAdd(remote_batches, 1u);
         if (graph_read_bytes != nullptr) {
           atomicAdd(reinterpret_cast<unsigned long long*>(graph_read_bytes),
-                    static_cast<unsigned long long>(payload_bytes));
+                    static_cast<unsigned long long>(
+                      payload_bytes + sizeof(u32) * matching));
         }
         if (graph_live_extent_reads != nullptr && short_reads != 0) {
           atomicAdd(graph_live_extent_reads, short_reads);
@@ -2001,7 +2008,9 @@ __device__ u32 fetch_graph_records_batch(
         }
         add_dynamic_graph_read_telemetry(
           dynamic_telemetry, dynamic_short_reads, dynamic_full_reads,
-          dynamic_payload_bytes, dynamic_fallback_reads);
+          dynamic_payload_bytes +
+            sizeof(u32) * (dynamic_short_reads + dynamic_full_reads),
+          dynamic_fallback_reads);
         // Count one fallback only when its first full WQE is admitted. Further
         // full snapshot retries remain graph_read_retries but are not another
         // stale-hint fallback.
@@ -2109,7 +2118,7 @@ __device__ u32 fetch_graph_records_batch(
       u8* record = graph_record_pointer(params, descriptor.query_slot, slot);
       const i32 status = shard_status[shard];
       const u32 physical_transfer_bytes =
-        live_extent_enabled ? request_bytes[index] : params.graph_entry_bytes;
+        class_guided_enabled ? request_bytes[index] : params.graph_entry_bytes;
       const bool header_neighbor_body =
         header_neighbor &&
         (remote_reads[index] & kGraphReadHeaderNeighborBody) != 0;
@@ -2120,7 +2129,7 @@ __device__ u32 fetch_graph_records_batch(
       const bool partial_read = available_bytes < params.graph_entry_bytes;
       u32 required_bytes = 0;
       const bool prefix_valid =
-        status == 0 && graph_record_validation::required_live_extent_bytes(
+        status == 0 && graph_record_validation::required_class_guided_bytes(
                          record, available_bytes, params.graph_degree,
                          params.graph_entry_capacity, required_bytes);
       // Capacity is checked before checksum acceptance. This prevents a
@@ -2134,13 +2143,18 @@ __device__ u32 fetch_graph_records_batch(
       const bool extent_underhint = status == 0 && partial_read &&
                                     prefix_valid &&
                                     required_bytes > available_bytes;
-      const graph_record_validation::SnapshotState snapshot =
+      auto snapshot =
         status == 0 && !short_read_requires_full
           ? (partial_read
                ? classify_short_graph_record(params, record, available_bytes,
                                              handles[index])
                : classify_graph_record(params, record, handles[index]))
           : graph_record_validation::SnapshotState::invalid;
+      if (snapshot == graph_record_validation::SnapshotState::valid &&
+          !graph_record_validation::graph_publication_stable_across_read(
+            record, record + params.graph_entry_bytes)) {
+        snapshot = graph_record_validation::SnapshotState::invalid;
+      }
       const bool started_with_short =
         (remote_reads[index] & kGraphReadStartedWithShortExtent) != 0;
       const bool header_neighbor_full_fallback =

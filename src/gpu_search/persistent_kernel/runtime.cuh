@@ -4,11 +4,11 @@
 
 namespace gpu_search::persistent_kernel_detail {
 
-template <bool EnableAsfe>
+template <bool EnableDecoupledSearchProgression>
 __device__ void direct_read_owner_loop(const PersistentKernelParams& params,
                                        u32 queue_count, u32 owner_block);
 
-template <u32 Threads, bool EnableAsfe,
+template <u32 Threads, bool EnableDecoupledSearchProgression,
           u32 PqSubquantizers = kPersistentRuntimePqSubquantizers>
 __global__ __launch_bounds__(
   Threads,
@@ -19,7 +19,7 @@ __global__ __launch_bounds__(
   static_assert(Threads == 128 || Threads == 256);
   const bool unified_dispatch = params.direct_owner_block_count != 0;
   if (unified_dispatch && blockIdx.x < params.direct_owner_block_count) {
-    direct_read_owner_loop<EnableAsfe>(params, params.direct_batch_queue_count,
+    direct_read_owner_loop<EnableDecoupledSearchProgression>(params, params.direct_batch_queue_count,
                                        blockIdx.x);
     return;
   }
@@ -324,7 +324,7 @@ __global__ __launch_bounds__(
       idle_cycles = 256u + ((blockIdx.x * 131u) & 1023u);
     }
     __syncthreads();
-    process_query<EnableAsfe, PqSubquantizers>(
+    process_query<EnableDecoupledSearchProgression, PqSubquantizers>(
       params, descriptor, frontier_controller);
     __syncthreads();
   }
@@ -403,7 +403,13 @@ __device__ __forceinline__ void complete_direct_batch_with_unadmitted_tail(
 __device__ __forceinline__ bool is_mandatory_fenced_tail(
   const DirectBatchDescriptor& descriptor) {
   return (descriptor.flags & (kDirectBatchFlagMandatoryFencedTail |
-                              kDirectBatchFlagMixedMandatoryFencedTail)) != 0;
+                              kDirectBatchFlagMixedMandatoryFencedTail |
+                              kDirectBatchFlagGraphPublicationTail)) != 0;
+}
+
+__device__ __forceinline__ bool is_graph_publication_tail(
+  const DirectBatchDescriptor& descriptor) {
+  return (descriptor.flags & kDirectBatchFlagGraphPublicationTail) != 0;
 }
 
 __device__ __forceinline__ bool is_mixed_mandatory_fenced_tail(
@@ -411,10 +417,11 @@ __device__ __forceinline__ bool is_mixed_mandatory_fenced_tail(
   return (descriptor.flags & kDirectBatchFlagMixedMandatoryFencedTail) != 0;
 }
 
-// Mandatory descriptors deliberately avoid a per-request byte array: every
-// prefix entry is one full exact record and every suffix entry is one u64
-// header. This is also essential because the owner CTA cannot dereference a
-// query CTA's shared-memory scratch.
+// Exact-record mandatory descriptors deliberately avoid a per-request byte
+// array: every prefix entry is one full exact record and every suffix entry is
+// one u64 header. Graph publication trains retain their device-global prefix
+// lengths and synthesize four-byte version trailers in the owner. The owner
+// CTA cannot dereference a query CTA's shared-memory scratch.
 __device__ __forceinline__ u32 direct_batch_request_length(
   const DirectBatchDescriptor& descriptor, u32 index) {
   if (is_mandatory_fenced_tail(descriptor) &&
@@ -425,7 +432,7 @@ __device__ __forceinline__ u32 direct_batch_request_length(
                                              : descriptor.request_bytes[index];
 }
 
-template <bool EnableAsfe>
+template <bool EnableDecoupledSearchProgression>
 __device__ void direct_read_owner_loop(const PersistentKernelParams& params,
                                        u32 queue_count, u32 owner_block) {
 #ifdef DUETANN_HAVE_GPUNETIO
@@ -560,7 +567,7 @@ __device__ void direct_read_owner_loop(const PersistentKernelParams& params,
           // critical descriptor was visible.
           bool popped = device_ring_try_pop(critical_queue, descriptor);
           if (!popped && batch_count == 0) {
-            if constexpr (EnableAsfe) {
+            if constexpr (EnableDecoupledSearchProgression) {
               if (params.direct_speculative_batch_queues != nullptr) {
                 popped = device_ring_try_pop(speculative_queue, descriptor);
                 if (popped) {
@@ -585,8 +592,8 @@ __device__ void direct_read_owner_loop(const PersistentKernelParams& params,
         const bool mandatory_fenced_tail = is_mandatory_fenced_tail(descriptor);
         const bool mixed_mandatory_tail =
           is_mixed_mandatory_fenced_tail(descriptor);
-        const bool exact_snapshot_tail =
-          (descriptor.flags & kDirectBatchFlagMandatoryFencedTail) != 0;
+        const bool graph_publication_tail =
+          is_graph_publication_tail(descriptor);
         // A one-CQE exact snapshot train is an indivisible owner submission:
         // if ordinary critical work was already collected, defer the train;
         // if the train is first, stop collecting after it. This prevents an
@@ -602,20 +609,23 @@ __device__ void direct_read_owner_loop(const PersistentKernelParams& params,
            descriptor.completion_status != nullptr &&
            descriptor.speculative_completion_status == nullptr &&
            descriptor.speculative_completion_timestamp_ns == nullptr) ||
-          (EnableAsfe && !mandatory_fenced_tail && split != 0 &&
+          (EnableDecoupledSearchProgression && !mandatory_fenced_tail && split != 0 &&
            descriptor.completion_status != nullptr &&
            descriptor.priority ==
              static_cast<u8>(DirectBatchPriority::critical) &&
            split < descriptor.request_count &&
            descriptor.speculative_completion_status != nullptr) ||
           (mandatory_fenced_tail && split != 0 &&
-           exact_snapshot_tail != mixed_mandatory_tail &&
+           direct_batch_mandatory_tail_flags_valid(descriptor.flags) &&
            descriptor.completion_status != nullptr &&
-           descriptor.priority ==
-             static_cast<u8>(DirectBatchPriority::critical) &&
-           ((!mixed_mandatory_tail && descriptor.request_count == 2u * split) ||
-            (mixed_mandatory_tail && descriptor.request_count >= 2u * split)) &&
-           descriptor.request_bytes == nullptr &&
+           (graph_publication_tail ||
+            descriptor.priority ==
+              static_cast<u8>(DirectBatchPriority::critical)) &&
+           ((graph_publication_tail && descriptor.request_count == split) ||
+            (!graph_publication_tail &&
+             ((!mixed_mandatory_tail && descriptor.request_count == 2u * split) ||
+              (mixed_mandatory_tail && descriptor.request_count >= 2u * split)))) &&
+           (graph_publication_tail || descriptor.request_bytes == nullptr) &&
            descriptor.speculative_completion_status == nullptr &&
            descriptor.speculative_completion_timestamp_ns == nullptr &&
            (descriptor.flags & ~kDirectBatchKnownFlags) == 0);
@@ -632,7 +642,11 @@ __device__ void direct_read_owner_loop(const PersistentKernelParams& params,
           bool request_lengths_valid = true;
           for (u32 index = 0; index < descriptor.request_count; ++index) {
             if (descriptor.request_shards[index] != memory_node) continue;
-            if (mandatory_fenced_tail || (EnableAsfe && split != 0)) {
+            if (graph_publication_tail) {
+              ++matching;
+              ++tail_matching;
+            } else if (mandatory_fenced_tail ||
+                       (EnableDecoupledSearchProgression && split != 0)) {
               if (index >= split)
                 ++tail_matching;
               else
@@ -646,7 +660,21 @@ __device__ void direct_read_owner_loop(const PersistentKernelParams& params,
               request_length != 0 && request_length <= descriptor.bytes &&
               request_length <= DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE;
           }
-          if (mandatory_fenced_tail) {
+          if (graph_publication_tail) {
+            const u64 graph_scratch_iova =
+              reinterpret_cast<u64>(params.graph_scratch) -
+              params.direct_local_iova_base;
+            for (u32 index = 0; index < split; ++index) {
+              if (descriptor.request_shards[index] != memory_node) continue;
+              u64 trailer_remote_offset = 0;
+              u64 trailer_local_iova = 0;
+              request_lengths_valid &= graph_publication_trailer_layout(
+                descriptor.remote_offsets[index],
+                descriptor.local_iova_offsets[index], graph_scratch_iova,
+                descriptor.bytes, kPersistentGraphReadBytes,
+                trailer_remote_offset, trailer_local_iova);
+            }
+          } else if (mandatory_fenced_tail) {
             for (u32 index = 0; index < split; ++index) {
               request_lengths_valid &=
                 descriptor.request_shards[index] ==
@@ -695,7 +723,7 @@ __device__ void direct_read_owner_loop(const PersistentKernelParams& params,
           matching + (mandatory_fenced_tail ? tail_matching : 0u);
         // A mandatory train has only the final CQ boundary. Older hardware
         // that requires dump WQEs therefore needs one final dump, not the two
-        // dumps used by the independently completed ASFE prefix/tail pair.
+        // dumps used by the independently completed decoupled-search-progression prefix/tail pair.
         const u32 completion_wqes = need_dump ? 1u : 0u;
         if (needed + completion_wqes > qp->sq_wqe_num) {
           complete_direct_batch_with_unadmitted_tail(descriptor, -E2BIG,
@@ -749,7 +777,7 @@ __device__ void direct_read_owner_loop(const PersistentKernelParams& params,
           total_tail_wqes += candidate_tail;
           continue;
         }
-        if constexpr (EnableAsfe) {
+        if constexpr (EnableDecoupledSearchProgression) {
           const u32 critical_fence_wqes = need_dump ? 1u : 0u;
           const u32 tail_fence_wqes = need_dump ? 1u : 0u;
           const bool fits = can_steal_sq_slack &&
@@ -805,7 +833,7 @@ __device__ void direct_read_owner_loop(const PersistentKernelParams& params,
       const u32 batch_offset = shared_wqe_offsets[warp_in_block][batch];
       const u32 critical_count =
         (is_mandatory_fenced_tail(descriptor) ||
-         (EnableAsfe && descriptor.critical_request_count != 0))
+         (EnableDecoupledSearchProgression && descriptor.critical_request_count != 0))
           ? static_cast<u32>(descriptor.critical_request_count)
           : static_cast<u32>(descriptor.request_count);
       u32 matched_before = 0;
@@ -865,20 +893,43 @@ __device__ void direct_read_owner_loop(const PersistentKernelParams& params,
         if (matching == 0) continue;
         const u32 batch_offset = shared_tail_wqe_offsets[warp_in_block][batch];
         const u32 split = descriptor.critical_request_count;
+        const bool graph_publication_tail =
+          is_graph_publication_tail(descriptor);
+        const u32 tail_begin = graph_publication_tail ? 0u : split;
+        const u32 tail_end = graph_publication_tail
+          ? split : static_cast<u32>(descriptor.request_count);
+        const u64 graph_scratch_iova = graph_publication_tail
+          ? reinterpret_cast<u64>(params.graph_scratch) -
+              params.direct_local_iova_base
+          : 0;
         u32 matched_before = 0;
-        for (u32 base = split; base < descriptor.request_count;
-             base += warp_width) {
+        for (u32 base = tail_begin; base < tail_end; base += warp_width) {
           const u32 index = base + lane;
           const bool matching_request =
-            index < descriptor.request_count &&
-            descriptor.request_shards[index] == memory_node;
+            index < tail_end && descriptor.request_shards[index] == memory_node;
           const u32 matching_mask =
             __ballot_sync(0xffffffffu, matching_request);
+          u64 trailer_remote_offset = 0;
+          u64 trailer_local_iova = 0;
+          if (matching_request) {
+            if (graph_publication_tail) {
+              (void)graph_publication_trailer_layout(
+                descriptor.remote_offsets[index],
+                descriptor.local_iova_offsets[index], graph_scratch_iova,
+                descriptor.bytes, kPersistentGraphReadBytes,
+                trailer_remote_offset, trailer_local_iova);
+            } else {
+              trailer_remote_offset = descriptor.remote_offsets[index];
+              trailer_local_iova = descriptor.local_iova_offsets[index];
+            }
+          }
           const u32 request_length = matching_request
-            ? direct_batch_request_length(descriptor, index) : 0u;
+            ? (graph_publication_tail ? sizeof(u32)
+                                      : direct_batch_request_length(descriptor, index))
+            : 0u;
           const bool remote_range_valid = !matching_request ||
             direct_remote_range_valid(
-              region.bytes, descriptor.remote_offsets[index], request_length);
+              region.bytes, trailer_remote_offset, request_length);
           const u32 invalid_mask = __ballot_sync(
             0xffffffffu, matching_request && !remote_range_valid);
           if (lane == 0 && invalid_mask != 0) {
@@ -908,9 +959,8 @@ __device__ void direct_read_owner_loop(const PersistentKernelParams& params,
                                     : 0u));
             doca_gpu_dev_verbs_wqe_prepare_read(
               qp, wqe, ticket, flags,
-              region.address + descriptor.remote_offsets[index], region.rkey,
-              descriptor.local_iova_offsets[index], params.direct_local_mkey,
-              request_length);
+              region.address + trailer_remote_offset, region.rkey,
+              trailer_local_iova, params.direct_local_mkey, request_length);
           }
           matched_before += __popc(matching_mask);
         }
@@ -924,14 +974,14 @@ __device__ void direct_read_owner_loop(const PersistentKernelParams& params,
     // critical owner/CQ path for all valid queries.  A bad address leaves its
     // WQE slot unprepared and the whole SQ train is rejected before the
     // doorbell, so no invalid READ can reach the NIC.  Complete independently
-    // announced ASFE tails as well or the owner watchdog would retain debt.
+    // announced decoupled-search-progression tails as well or the owner watchdog would retain debt.
     if ((shared_batch_counts[warp_in_block] & 0x80000000u) != 0) {
       if (lane == 0) {
         for (u32 batch = 0; batch < batch_count; ++batch) {
           const DirectBatchDescriptor descriptor =
             shared_batches[warp_in_block][batch];
           complete_direct_batch(descriptor, -ERANGE, owner_progress);
-          if constexpr (EnableAsfe) {
+          if constexpr (EnableDecoupledSearchProgression) {
             if (!is_mandatory_fenced_tail(descriptor) &&
                 shared_tail_matching_counts[warp_in_block][batch] != 0) {
               complete_direct_batch(
@@ -961,7 +1011,7 @@ __device__ void direct_read_owner_loop(const PersistentKernelParams& params,
           } else {
             ++critical_batches;
           }
-          if constexpr (EnableAsfe) {
+          if constexpr (EnableDecoupledSearchProgression) {
             if (shared_tail_matching_counts[warp_in_block][batch] != 0) {
               if (is_mandatory_fenced_tail(
                     shared_batches[warp_in_block][batch])) {
@@ -991,7 +1041,7 @@ __device__ void direct_read_owner_loop(const PersistentKernelParams& params,
           reinterpret_cast<u64>(params.direct_dump) -
             params.direct_local_iova_base,
           params.direct_local_mkey, 1);
-        if constexpr (EnableAsfe) {
+        if constexpr (EnableDecoupledSearchProgression) {
           if (tail_read_wqes != 0) {
             const doca_gpu_dev_verbs_ticket_t tail_dump_ticket =
               first_wqe + tail_wqe_base + tail_read_wqes;
@@ -1102,7 +1152,7 @@ __device__ void direct_read_owner_loop(const PersistentKernelParams& params,
 
       i32 tail_status = critical_status;
       u64 tail_completion_ns = critical_completion_ns;
-      if constexpr (EnableAsfe) {
+      if constexpr (EnableDecoupledSearchProgression) {
         if (!mandatory_snapshot_train && critical_status == 0 &&
             tail_read_wqes != 0) {
           tail_status = poll_direct_cq(completion_queue, first_completion + 1u,

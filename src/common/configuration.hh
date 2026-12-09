@@ -70,11 +70,11 @@ public:
   bool gpu_dynamic_graph_extent_hints{true};
   // Contribution-level GPU-RDMA search-progression mode. Formal modes own
   // both the frontier widths and Beam merge implementation so an experiment
-  // cannot accidentally retain a half-enabled ASFE path.
+  // cannot accidentally retain a half-enabled decoupled-search-progression path.
   str gpu_rdma_search_progression_mode{"manual"};
   // Motivation/causal-ablation switch: enable exact mandatory-frontier
   // issue-before-commit without requiring issue_width > commit_width.  This
-  // permits a strict persistent+Stable-Run A/B in which both variants read
+  // permits a strict persistent+co-rank preview A/B in which both variants read
   // exactly commit_width graph records and speculative tail reads are absent.
   bool gpu_exact_frontier_early_issue{false};
   bool gpu_terminal_exact_prefetch{true};
@@ -93,7 +93,7 @@ public:
   // a latency target: transport errors still fail immediately.
   u32 gpu_direct_timeout_ms{250};
   u32 gpu_persistent_blocks_per_sm{4};
-  // Per-thread device stack floor for the out-of-line ASFE/CUB call chain.
+  // Per-thread device stack floor for the out-of-line decoupled-search-progression/CUB call chain.
   // Keep this explicit so a toolkit-specific requirement is diagnosable and
   // adjustable without changing kernel code.
   u32 gpu_device_stack_bytes{4096};
@@ -122,6 +122,8 @@ public:
   // Motivation/diagnostic gate: do not admit a Stage2 descriptor until it
   // has aged this long. Zero is the production behavior.
   u32 storage_owner_stage2_initial_delay_ms{0};
+  bool storage_owner_stage2_start_paused{false};
+  bool storage_owner_stage2_disabled{false};
   bool storage_owner_stage2_score_many{true};
   u32 storage_owner_stage2_score_many_min_items{128};
   // Combine ready logical Stage2 home requests that share a peer and wire
@@ -196,7 +198,7 @@ public:
   }
 
   bool adaptive_dynamic_graph_access_enabled() const {
-    return gpu_query_graph_read_policy == "live-extent" &&
+    return gpu_query_graph_read_policy == "class-guided" &&
       gpu_dynamic_graph_extent;
   }
 

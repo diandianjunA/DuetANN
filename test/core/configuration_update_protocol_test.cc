@@ -143,10 +143,10 @@ int main() {
 
   const auto stable_run_config =
     make_config(false, false, "STABLE-RUN");
-  assert(stable_run_config.gpu_query_beam_merge_policy == "stable-run");
+  assert(stable_run_config.gpu_query_beam_merge_policy == "co-rank");
   const auto live_extent_config =
     make_config(false, false, {}, "LIVE-EXTENT");
-  assert(live_extent_config.gpu_query_graph_read_policy == "live-extent");
+  assert(live_extent_config.gpu_query_graph_read_policy == "class-guided");
   const auto header_neighbor_config =
     make_config(false, false, {}, "HEADER-NEIGHBOR");
   assert(header_neighbor_config.gpu_query_graph_read_policy ==
@@ -154,7 +154,7 @@ int main() {
   const auto static_only_extent_config =
     make_config(false, false, {}, "LIVE-EXTENT", "false");
   assert(static_only_extent_config.gpu_query_graph_read_policy ==
-         "live-extent");
+         "class-guided");
   assert(!static_only_extent_config.gpu_dynamic_graph_extent);
 
   const auto fixed_graph_access = make_config(
@@ -167,7 +167,7 @@ int main() {
   const auto adaptive_graph_access = make_config(
     false, false, {}, {}, {}, {}, "ADAPTIVE");
   assert(adaptive_graph_access.dynamic_graph_access_mode == "adaptive");
-  assert(adaptive_graph_access.gpu_query_graph_read_policy == "live-extent");
+  assert(adaptive_graph_access.gpu_query_graph_read_policy == "class-guided");
   assert(adaptive_graph_access.gpu_dynamic_graph_extent);
   assert(adaptive_graph_access.adaptive_dynamic_graph_access_enabled());
 
@@ -185,7 +185,7 @@ int main() {
          "decoupled");
   assert(decoupled_progression.gpu_graph_commit_width == 16);
   assert(decoupled_progression.gpu_graph_issue_width == 32);
-  assert(decoupled_progression.gpu_query_beam_merge_policy == "stable-run");
+  assert(decoupled_progression.gpu_query_beam_merge_policy == "co-rank");
   assert(decoupled_progression.decoupled_gpu_rdma_search_progression_enabled());
 
   assert(decoupled_progression.gpu_exact_frontier_early_issue);
@@ -221,7 +221,7 @@ int main() {
   // static-only and other engineering ablations.
   expect_configuration_rejected([] {
     (void)make_config(
-      false, false, {}, "live-extent", {}, {}, "fixed");
+      false, false, {}, "class-guided", {}, {}, "fixed");
   });
   expect_configuration_rejected([] {
     (void)make_config(
@@ -350,10 +350,10 @@ int main() {
   assert(full_profile.storage_owner_stage2_batch_max_wait_us == 25'000);
   assert(full_profile.storage_owner_reverse_coalesce_max == 256);
   assert(full_profile.dynamic_graph_access_mode == "adaptive");
-  assert(full_profile.gpu_query_graph_read_policy == "live-extent");
+  assert(full_profile.gpu_query_graph_read_policy == "class-guided");
   assert(full_profile.gpu_dynamic_graph_extent_hints);
   assert(full_profile.gpu_rdma_search_progression_mode == "decoupled");
-  assert(full_profile.gpu_query_beam_merge_policy == "stable-run");
+  assert(full_profile.gpu_query_beam_merge_policy == "co-rank");
   assert(full_profile.gpu_exact_frontier_early_issue);
   assert(full_profile.gpu_graph_issue_width == 32);
 
@@ -395,7 +395,7 @@ int main() {
          full_profile.dynamic_graph_access_mode);
   assert(all_on.gpu_rdma_search_progression_mode ==
          full_profile.gpu_rdma_search_progression_mode);
-  assert(all_on.gpu_query_beam_merge_policy == "stable-run");
+  assert(all_on.gpu_query_beam_merge_policy == "co-rank");
 
   const auto c1_only_off = make_config_with_extra(
     {"--profile", "full", "--c1", "off"});
@@ -424,9 +424,9 @@ int main() {
     (void)make_config_with_extra({"--c2", "invalid"});
   });
   const auto baseline_override = make_config_with_extra({
-    "--profile", "baseline", "--gpu-query-beam-merge-policy", "stable-run"});
+    "--profile", "baseline", "--gpu-query-beam-merge-policy", "co-rank"});
   assert(baseline_override.c3 == "custom");
-  assert(baseline_override.gpu_query_beam_merge_policy == "stable-run");
+  assert(baseline_override.gpu_query_beam_merge_policy == "co-rank");
   const auto c1_override = make_config_with_extra({
     "--profile", "full", "--storage-owner-stage2-score-many", "false"});
   assert(c1_override.c1 == "custom");

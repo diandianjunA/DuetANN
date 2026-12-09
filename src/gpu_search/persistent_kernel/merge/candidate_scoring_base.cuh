@@ -42,7 +42,7 @@ struct CandidateWorkspace {
 inline constexpr u32 kMergeFlagExpanded = 1u;
 
 struct BeamMergeCycleBreakdown {
-  // One stable-run call writes a call-local breakdown.  The query keeps a
+  // One co-rank prepared-run call writes a call-local breakdown.  The query keeps a
   // separate instance and explicitly accumulates these fields across rounds;
   // legacy leaves them untouched.
   u64 prepare{};

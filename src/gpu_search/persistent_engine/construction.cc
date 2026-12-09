@@ -121,9 +121,9 @@ void PersistentSearchEngine::Impl::initialize(
     }
     if (device_stack_limit < requested_stack) {
       throw std::runtime_error(
-        "CUDA did not honor the configured ASFE device stack floor");
+        "CUDA did not honor the configured decoupled-search-progression device stack floor");
     }
-    std::cerr << "[gpu-search] ASFE device stack bytes/thread="
+    std::cerr << "[gpu-search] decoupled-search-progression device stack bytes/thread="
               << device_stack_limit << " requested=" << requested_stack << "\n";
   }
   std::array<PersistentKernelOccupancy, 2> occupancies{};
@@ -160,7 +160,7 @@ void PersistentSearchEngine::Impl::initialize(
       "compact legacy scratch requires the legacy GPU beam merge policy");
   }
 #elif !DUETANN_PERSISTENT_LEGACY_MERGE
-  if (config.gpu_query_beam_merge_policy != "stable-run") {
+  if (config.gpu_query_beam_merge_policy != "co-rank") {
     throw std::invalid_argument(
       "GPU beam merge policy \"" + config.gpu_query_beam_merge_policy +
       "\" requires a build with DUETANN_PERSISTENT_LEGACY_MERGE=ON");
@@ -234,20 +234,20 @@ void PersistentSearchEngine::Impl::initialize(
   }
   std::vector<u8> graph_extent_classes;
   format::GraphExtentHeader graph_extent_header{};
-  const bool live_extent_graph_reads =
-    config.gpu_query_graph_read_policy == "live-extent";
+  const bool class_guided_graph_reads =
+    config.gpu_query_graph_read_policy == "class-guided";
   const bool header_neighbor_graph_reads =
     config.gpu_query_graph_read_policy == "header-neighbor";
   const bool variable_graph_reads =
-    live_extent_graph_reads || header_neighbor_graph_reads;
+    class_guided_graph_reads || header_neighbor_graph_reads;
   const std::filesystem::path graph_extent_path =
     index_path::graph_extent_file(config.resolved_index_prefix());
-  if (live_extent_graph_reads && config.gpu_dynamic_graph_extent_hints) {
+  if (class_guided_graph_reads && config.gpu_dynamic_graph_extent_hints) {
     if (!format::read_graph_extent_sidecar(graph_extent_path,
                                            graph_extent_header,
                                            graph_extent_classes, &load_error)) {
       throw std::runtime_error(
-        "live-extent graph reads require a valid extent sidecar: " +
+        "class-guided graph reads require a valid extent sidecar: " +
         load_error);
     }
     const u64 expected_build_fingerprint =
@@ -267,13 +267,13 @@ void PersistentSearchEngine::Impl::initialize(
         graph_extent_path.string());
     }
     graph_extent_sidecar_bytes = graph_extent_classes.size();
-    std::cerr << "[gpu-search] graph-read-policy=live-extent"
+    std::cerr << "[gpu-search] graph-read-policy=class-guided"
               << " extent_quantum=" << format::kGraphExtentQuantum
               << " extent_source=" << graph_extent_path
               << " extent_classes=" << graph_extent_classes.size()
               << " extent_payload_bytes=" << graph_extent_sidecar_bytes << '\n';
-  } else if (live_extent_graph_reads) {
-    std::cerr << "[gpu-search] graph-read-policy=live-extent"
+  } else if (class_guided_graph_reads) {
+    std::cerr << "[gpu-search] graph-read-policy=class-guided"
               << " extent_quantum=" << format::kGraphExtentQuantum
               << " extent_source=validated_online_adaptation"
               << " extent_classes=" << index.layout.num_nodes << '\n';
@@ -513,7 +513,7 @@ void PersistentSearchEngine::Impl::initialize(
   // The sidecar remains exactly one byte per base node on disk. Round only
   // the device allocation to a u32 word so the last real byte can be repaired
   // with an in-bounds packed CAS.
-  const u64 graph_extent_device_bytes = live_extent_graph_reads
+  const u64 graph_extent_device_bytes = class_guided_graph_reads
     ? align_up(config.gpu_dynamic_graph_extent_hints
                  ? graph_extent_sidecar_bytes : index.layout.num_nodes,
                sizeof(u32))
@@ -654,7 +654,7 @@ void PersistentSearchEngine::Impl::initialize(
 
   device_allocate(d_shards, index.shards.size(),
                   "cudaMalloc(GPU navigation shards)");
-  if (live_extent_graph_reads) {
+  if (class_guided_graph_reads) {
     device_allocate(
       d_graph_extent_class_words,
       static_cast<size_t>(graph_extent_device_bytes / sizeof(u32)),
@@ -1054,10 +1054,10 @@ void PersistentSearchEngine::Impl::initialize(
       << "\",\"graph_read_policy\":\"" << config.gpu_query_graph_read_policy
       << "\",\"graph_extent_quantum\":" << format::kGraphExtentQuantum
       << ",\"dynamic_graph_extent_enabled\":"
-      << (live_extent_graph_reads && config.gpu_dynamic_graph_extent ? "true"
+      << (class_guided_graph_reads && config.gpu_dynamic_graph_extent ? "true"
                                                                      : "false")
       << ",\"graph_extent_source\":\""
-      << (live_extent_graph_reads
+      << (class_guided_graph_reads
             ? (config.gpu_dynamic_graph_extent
                  ? "static_gextent8_plus_dynamic_incarnation_tag"
                  : "offline_global_ordinal_gextent8")
@@ -1115,7 +1115,7 @@ void PersistentSearchEngine::Impl::initialize(
     .centroid_route_fanout = config.gpu_centroid_route_fanout,
     .commit_width = config.gpu_graph_commit_width,
     .issue_width = config.gpu_graph_issue_width,
-    .beam_merge_policy = config.gpu_query_beam_merge_policy == "stable-run"
+    .beam_merge_policy = config.gpu_query_beam_merge_policy == "co-rank"
                            ? static_cast<u32>(BeamMergePolicy::stable_run)
                            : static_cast<u32>(BeamMergePolicy::legacy),
     .terminal_exact_prefetch_enabled = config.gpu_terminal_exact_prefetch ? 1u : 0u,
@@ -1161,14 +1161,14 @@ void PersistentSearchEngine::Impl::initialize(
     .graph_scratch = d_graph_scratch,
     .graph_read_policy = header_neighbor_graph_reads
                            ? static_cast<u32>(GraphReadPolicy::header_neighbor)
-                         : live_extent_graph_reads
-                           ? static_cast<u32>(GraphReadPolicy::live_extent)
+                         : class_guided_graph_reads
+                           ? static_cast<u32>(GraphReadPolicy::class_guided)
                            : static_cast<u32>(GraphReadPolicy::fixed),
     .graph_extent_class_words = d_graph_extent_class_words,
     .dynamic_graph_extent_enabled =
-      live_extent_graph_reads && config.gpu_dynamic_graph_extent ? 1u : 0u,
+      class_guided_graph_reads && config.gpu_dynamic_graph_extent ? 1u : 0u,
     .dynamic_graph_extent_bootstrap_enabled =
-      live_extent_graph_reads && config.gpu_dynamic_graph_extent &&
+      class_guided_graph_reads && config.gpu_dynamic_graph_extent &&
         config.gpu_dynamic_graph_extent_hints ? 1u : 0u,
     .graph_request_bytes = d_graph_request_bytes,
     .speculative_graph_request_shards = d_speculative_graph_request_shards,

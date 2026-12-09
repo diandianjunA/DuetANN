@@ -98,14 +98,14 @@ struct CompletionDescriptor {
   u64 beam_merge_sort_cycles{};
   u64 beam_merge_materialize_cycles{};
   // Actual graph-record RDMA payload issued by this query. Unlike
-  // remote_pages, this includes snapshot retries and live-extent fallback
+  // remote_pages, this includes snapshot retries and class-guided fallback
   // reads and therefore cannot be reconstructed from the physical record
   // size when variable-length reads are enabled.
   u64 graph_read_bytes{};
   // Physical graph bytes fetched for dynamic handles only. Keeping this
   // separate exposes quantized-extent savings hidden by the base population.
   u64 dynamic_graph_read_bytes{};
-  // Adaptive Speculative Frontier Execution (ASFE) keeps communication issue
+  // Decoupled search progression keeps communication issue
   // width independent from authoritative graph-expansion commit width. These
   // counters are query-local and are reduced into Telemetry by the host
   // completion loop. In particular, graph_page_requests remains sourced from

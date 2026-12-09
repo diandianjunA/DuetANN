@@ -423,5 +423,37 @@ int main() {
   assert(validated.edge_count == static_cast<u64>(kNodes) * kDegree);
   assert(!fs::exists(
       fs::path{validate.output_prefix.string() + ".repartition.plan.json"}));
+
+  json metis_source_metadata = source_metadata;
+  metis_source_metadata["partition_strategy"] = "metis";
+  {
+    std::ofstream output(fs::path{source_prefix.string() + ".meta.json"},
+                         std::ios::trunc);
+    output << metis_source_metadata << '\n';
+    assert(output.good());
+  }
+  const fs::path resharded_prefix = temporary.path / "metis_two_shards";
+  MetisRepartitionOptions resharded;
+  resharded.input_prefix = source_prefix;
+  resharded.output_prefix = resharded_prefix;
+  resharded.input_strategy = "metis";
+  resharded.num_memory_nodes = 2;
+  resharded.partition_max_degree = kDegree;
+  resharded.partition_imbalance = 1.05;
+  resharded.threads = 1;
+  resharded.pq_chunk_vectors = 128;
+  const auto resharded_result = repartition_schema16_index(resharded);
+  assert(resharded_result.shards == 2);
+  const json resharded_metadata =
+      read_json(fs::path{resharded_prefix.string() + ".meta.json"});
+  assert(resharded_metadata.at("num_memory_nodes") == 2);
+  const auto resharded_pointers =
+      read_idmaps(resharded_prefix, resharded_metadata);
+  assert(read_logical_graph(resharded_prefix, resharded_metadata,
+                            resharded_pointers) == source_graph);
+  assert(service::index_metadata::load_metadata(
+      resharded_prefix, runtime_metadata, &error));
+  assert(gpu_search::format::synthesize_distributed_view(
+      resharded_prefix, view, &error));
   return 0;
 }

@@ -104,9 +104,9 @@ PQ 数据；HostOrchestrated 每次读取动态 PQ 到主机 scratch，再复制
 参数最后生效；覆盖后的对应贡献标记为 `custom`，不会强制改回 profile 值。
 默认 `custom` 且三个开关为 `auto`，因此旧配置和手动底层参数保持原行为。
 
-- C1：两阶段更新、更新批处理、Stage2 合并、LeaseMerge 和反向更新合并。
-- C2：Live/DynaExtent 自适应图传输及其冷启动提示。
-- C3：前沿解耦、Stable-Run、提前发起和对应 issue width。
+- C1：两阶段更新、更新批处理、Stage2 合并、edge lease 和反向更新合并。
+- C2：邻接长度类别（adjacency-length classes）引导的自适应图传输及其冷启动提示。
+- C3：前沿解耦、co-rank 精确前沿预览、提前发起和对应 issue width。
 
 `config/profiles/` 提供 baseline、full 和 C1/C2/C3 独立开关的原生 INI 示例。
 每个示例都使用 `[profile]`、`[index]`、`[cluster]`、`[transport]`、`[gpu]`、

@@ -9,8 +9,10 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <numeric>
 #include <optional>
@@ -27,9 +29,11 @@
 #include "service/index_metadata.hh"
 #include "tools/breakdown_benchmark/dataset.hh"
 #include "tools/breakdown_benchmark/dynamic_id_pool.hh"
+#include "tools/breakdown_benchmark/gpu_utilization_trace.hh"
 #include "tools/breakdown_benchmark/maintenance_log.hh"
 #include "tools/breakdown_benchmark/progress.hh"
 #include "tools/breakdown_benchmark/report.hh"
+#include "tools/breakdown_benchmark/two_stage_sampler.hh"
 #include "vamana/vamana_node.hh"
 
 namespace tools::breakdown_benchmark {
@@ -186,6 +190,19 @@ void preflight_workload_inputs(
     require_matching_dim(recall_rows, config.dim, "recall query file");
   }
 
+  if (args.stage1_recall_checkpoint_interval != 0) {
+    const size_t checkpoint_count =
+      args.measure_ops / args.stage1_recall_checkpoint_interval;
+    for (size_t index = 0; index < checkpoint_count; ++index) {
+      const auto path = std::filesystem::path(args.stage1_groundtruth_dir) /
+        ("sample_" + std::to_string(index) + ".bin");
+      if (!std::filesystem::is_regular_file(path)) {
+        throw std::runtime_error(
+          "missing Stage1 checkpoint groundtruth: " + path.string());
+      }
+    }
+  }
+
   if (workload_has_performance_queries(args)) {
     const VectorRows performance_rows =
       read_vector_rows(args.performance_query_file, false);
@@ -206,7 +223,7 @@ void preflight_workload_inputs(
       throw std::runtime_error("groundtruth requires recall query vectors");
     }
     const GroundTruth truth = read_groundtruth_bin(args.groundtruth_file);
-    if (truth.rows != recall_rows.count) {
+    if (truth.rows > recall_rows.count) {
       throw std::runtime_error(
         "recall-query/groundtruth row count mismatch: queries=" +
         std::to_string(recall_rows.count) + " truth=" +
@@ -229,8 +246,9 @@ void preflight_workload_inputs(
         "base-only recall requires gpu-final-rerank-width >= recall-k");
     }
     const size_t checked_rows = args.recall_queries == 0
-      ? recall_rows.count
-      : std::min(args.recall_queries, recall_rows.count);
+      ? truth.rows
+      : std::min({args.recall_queries, recall_rows.count,
+              static_cast<size_t>(truth.rows)});
     if (args.recall_mode == "base_only") {
       for (size_t row = 0; row < checked_rows; ++row) {
         const u32* ids = truth.row(row);
@@ -305,6 +323,16 @@ nlohmann::json run_benchmark(ComputeService& service, const Args& args) {
       "coupled update mode is append-only: mixed workloads must set "
       "--write-upsert-ratio=0 and --write-delete-ratio=0");
   }
+  if (((args.two_stage_recall_interval_seconds != 0 &&
+        args.two_stage_recall_queries > 0) ||
+       args.stage1_recall_before_drain) &&
+      (service.config().synchronous_exact_updates_enabled() ||
+       (!service.config().storage_owner_stage2_start_paused &&
+        service.config().storage_owner_stage2_initial_delay_ms == 0))) {
+    throw std::invalid_argument(
+      "two-stage recall sampling requires decoupled updates and a positive "
+      "Stage2 diagnostic delay");
+  }
 
   const auto index_prefix = service.config().resolved_index_prefix();
   service::index_metadata::Metadata index_metadata;
@@ -378,6 +406,15 @@ nlohmann::json run_benchmark(ComputeService& service, const Args& args) {
     {"maintenance_timeout_ms", args.maintenance_timeout_ms == 0
       ? service.config().storage_owner_rpc_timeout_ms : args.maintenance_timeout_ms},
     {"maintenance_drain_skipped", args.skip_maintenance_drain},
+    {"two_stage_recall_interval_seconds",
+      args.two_stage_recall_interval_seconds},
+    {"two_stage_recall_queries", args.two_stage_recall_queries},
+    {"stage1_recall_checkpoint_interval",
+      args.stage1_recall_checkpoint_interval},
+    {"stage1_self_recall_queries", args.stage1_self_recall_queries},
+    {"stage1_groundtruth_dir", args.stage1_groundtruth_dir},
+    {"two_stage_diagnostic_delay_ms",
+      service.config().storage_owner_stage2_initial_delay_ms},
     {"recall_mode", args.recall_mode},
     {"recall_base_id_limit", args.recall_base_id_limit},
     {"insert_start_id", args.insert_start_id},
@@ -410,10 +447,10 @@ nlohmann::json run_benchmark(ComputeService& service, const Args& args) {
     {"gpu_query_graph_read_policy",
       service.config().gpu_query_graph_read_policy},
     {"gpu_dynamic_graph_extent",
-      service.config().gpu_query_graph_read_policy == "live-extent" &&
+      service.config().gpu_query_graph_read_policy == "class-guided" &&
         service.config().gpu_dynamic_graph_extent},
     {"gpu_dynamic_graph_extent_source",
-      service.config().gpu_query_graph_read_policy == "live-extent" &&
+      service.config().gpu_query_graph_read_policy == "class-guided" &&
           service.config().gpu_dynamic_graph_extent
         ? "incarnation_tagged_live_extent"
         : "full_physical_record"},
@@ -531,6 +568,10 @@ nlohmann::json run_benchmark(ComputeService& service, const Args& args) {
   // so stability never interprets a query-only window as a write stall.
   std::vector<ProgressSample> measure_insert_windows;
   std::vector<QueryLatencyWindow> measure_query_latency_windows;
+  TwoStageSampler* active_two_stage_sampler = nullptr;
+  nlohmann::json two_stage_samples = nullptr;
+  std::function<void(const char*, const char*, bool,
+                     const std::filesystem::path&)> run_recall_check;
 
   auto run_insert_phase_ops = [&](const std::string& label, size_t ops,
                                   uint32_t start_id) -> size_t {
@@ -573,7 +614,53 @@ nlohmann::json run_benchmark(ComputeService& service, const Args& args) {
         }
       });
     }
+    std::thread stage1_recall_thread;
+    if (label.starts_with("measure-") && args.stage1_recall_before_drain &&
+        args.stage1_recall_checkpoint_interval == 0) {
+      stage1_recall_thread = std::thread([&]() {
+        const auto recall_started = std::chrono::steady_clock::now();
+        const size_t stage1_target = std::min(ops, args.recall_queries);
+        try {
+          while (completed_ops.load(std::memory_order_acquire) < stage1_target &&
+                 !failed.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+          }
+          if (!failed.load(std::memory_order_acquire)) {
+            run_recall_check(
+              "stage1_only_before_drain", "stage1_only_recall", false,
+              args.groundtruth_file);
+            root["stage1_only_recall"]["insert_and_recall_seconds"] =
+              std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - recall_started).count();
+            root["stage1_only_recall"]["stage2_start_paused"] =
+              service.config().storage_owner_stage2_start_paused;
+            root["stage1_only_recall"]["stage2_disabled"] =
+              service.config().storage_owner_stage2_disabled;
+            root["stage1_only_recall"]["stage1_only_window_valid"] = true;
+            root["stage1_only_recall"]["stage1_publication_scope"] =
+              "all requested inserts acknowledged while Stage2 admission remained paused";
+          }
+        } catch (...) {
+          {
+            std::lock_guard<std::mutex> lock(error_mutex);
+            if (error == nullptr) error = std::current_exception();
+          }
+          failed.store(true, std::memory_order_release);
+        }
+        if (!args.stage2_resume_notice_file.empty()) {
+          const std::filesystem::path notice_path = args.stage2_resume_notice_file;
+          std::filesystem::path temporary = notice_path;
+          temporary += ".tmp";
+          {
+            std::ofstream notice(temporary);
+            notice << "stage1 recall completed\n";
+          }
+          std::filesystem::rename(temporary, notice_path);
+        }
+      });
+    }
     for (auto& worker : workers) worker.join();
+    if (stage1_recall_thread.joinable()) stage1_recall_thread.join();
     reporter.finish();
     if (error != nullptr) std::rethrow_exception(error);
     if (label.starts_with("measure-")) {
@@ -725,17 +812,18 @@ nlohmann::json run_benchmark(ComputeService& service, const Args& args) {
       "or shorten the warmup/measurement duration");
   };
 
-  auto run_recall_check = [&](const char* phase,
-                              const char* key,
-                              bool reset_after) {
-    if (args.groundtruth_file.empty()) {
+  run_recall_check = [&](const char* phase,
+                         const char* key,
+                         bool reset_after,
+                         const std::filesystem::path& groundtruth_file) {
+    if (groundtruth_file.empty()) {
       return;
     }
     if (recall_query_rows.count == 0) {
       throw std::runtime_error("recall requires query vectors");
     }
-    const GroundTruth gt = read_groundtruth_bin(args.groundtruth_file);
-    if (gt.rows != recall_query_rows.count) {
+    const GroundTruth gt = read_groundtruth_bin(groundtruth_file);
+    if (gt.rows > recall_query_rows.count) {
       throw std::runtime_error("recall-query/groundtruth row count mismatch");
     }
     const uint32_t recall_k = args.recall_k == 0 ? std::min<uint32_t>(service.config().k, gt.top_k) : args.recall_k;
@@ -743,8 +831,9 @@ nlohmann::json run_benchmark(ComputeService& service, const Args& args) {
       throw std::runtime_error("invalid recall k");
     }
     const size_t recall_queries = args.recall_queries == 0
-      ? recall_query_rows.count
-      : std::min<size_t>(args.recall_queries, recall_query_rows.count);
+      ? gt.rows
+      : std::min({args.recall_queries, recall_query_rows.count,
+              static_cast<size_t>(gt.rows)});
     const bool base_only = args.recall_mode == "base_only";
     const uint32_t recall_search_width = base_only
       ? service.config().gpu_final_rerank_width : recall_k;
@@ -768,12 +857,16 @@ nlohmann::json run_benchmark(ComputeService& service, const Args& args) {
     std::atomic<size_t> next_recall_query{0};
     std::atomic<bool> recall_failed{false};
     std::vector<double> per_query_recall(recall_queries, 0.0);
+    std::vector<std::vector<u32>> diagnostic_results(
+      args.stage1_recall_before_drain ? std::min<size_t>(recall_queries, 4) : 0);
     std::atomic<size_t> insufficient_base_results{0};
+    std::atomic<size_t> inserted_truth{0};
+    std::atomic<size_t> inserted_hits{0};
     std::exception_ptr recall_error;
     std::mutex recall_error_mutex;
     ProgressReporter recall_reporter(key, recall_completed, recall_queries, 0);
-    const size_t recall_workers = std::max<size_t>(
-      1, std::min<size_t>(args.client_threads, recall_queries));
+    const size_t recall_workers = args.stage1_recall_before_drain ? 1 :
+      std::max<size_t>(1, std::min<size_t>(args.client_threads, recall_queries));
     std::vector<std::thread> workers;
     workers.reserve(recall_workers);
     for (size_t worker = 0; worker < recall_workers; ++worker) {
@@ -799,7 +892,21 @@ nlohmann::json run_benchmark(ComputeService& service, const Args& args) {
                 result_ids.push_back(static_cast<uint32_t>(id));
               }
             }
+            if (qi < diagnostic_results.size()) {
+              diagnostic_results[qi] = result_ids;
+            }
             per_query_recall[qi] = recall_at(result_ids, gt.row(qi), recall_k);
+            size_t query_inserted_truth = 0;
+            size_t query_inserted_hits = 0;
+            for (u32 rank = 0; rank < recall_k; ++rank) {
+              const u32 truth_id = gt.row(qi)[rank];
+              if (truth_id < args.insert_start_id) continue;
+              ++query_inserted_truth;
+              query_inserted_hits += std::find(
+                result_ids.begin(), result_ids.end(), truth_id) != result_ids.end();
+            }
+            inserted_truth.fetch_add(query_inserted_truth, std::memory_order_relaxed);
+            inserted_hits.fetch_add(query_inserted_hits, std::memory_order_relaxed);
             recall_completed.fetch_add(1, std::memory_order_relaxed);
           }
         } catch (...) {
@@ -820,10 +927,12 @@ nlohmann::json run_benchmark(ComputeService& service, const Args& args) {
     const size_t insufficient_queries =
       insufficient_base_results.load(std::memory_order_relaxed);
     const bool result_set_complete = insufficient_queries == 0;
+    const size_t dynamic_truth = inserted_truth.load(std::memory_order_relaxed);
+    const size_t dynamic_hits = inserted_hits.load(std::memory_order_relaxed);
     root[key] = {
       {"phase", phase},
       {"query_file", args.recall_query_file},
-      {"groundtruth_file", args.groundtruth_file},
+      {"groundtruth_file", groundtruth_file.string()},
       {"queries", recall_queries},
       {"k", recall_k},
       {"mode", base_only ? "base_only" : "all"},
@@ -832,14 +941,84 @@ nlohmann::json run_benchmark(ComputeService& service, const Args& args) {
       {"queries_with_insufficient_base_results", insufficient_queries},
       {"result_set_complete", result_set_complete},
       {"recall", recall},
+      {"inserted_recall", dynamic_truth == 0 ? 0.0 :
+        static_cast<double>(dynamic_hits) / dynamic_truth},
+      {"inserted_truth", dynamic_truth},
+      {"inserted_hits", dynamic_hits},
+      {"first_inserted_id", args.insert_start_id},
     };
+    if (!diagnostic_results.empty()) {
+      root[key]["result_ids_first_queries"] = diagnostic_results;
+    }
     std::cerr << "[breakdown][recall] " << phase << " recall@" << recall_k << "=" << recall
               << " queries=" << recall_queries << std::endl;
     if (reset_after) {
       service.reset_breakdown_state();
     }
   };
-  run_recall_check("before_performance", "recall", true);
+
+  auto run_stage1_self_recall = [&](size_t inserted_count,
+                                    uint32_t first_inserted_id) {
+    const size_t query_count = std::min(
+      args.stage1_self_recall_queries, inserted_count);
+    const uint32_t recall_k = args.recall_k == 0
+      ? service.config().k : args.recall_k;
+    std::atomic<size_t> next_query{0};
+    std::atomic<size_t> hits{0};
+    std::atomic<bool> failed{false};
+    std::exception_ptr error;
+    std::mutex error_mutex;
+    nlohmann::json missed_ids = nlohmann::json::array();
+    const size_t worker_count = std::min<size_t>(16, query_count);
+    std::vector<std::thread> workers;
+    workers.reserve(worker_count);
+    for (size_t worker = 0; worker < worker_count; ++worker) {
+      workers.emplace_back([&]() {
+        try {
+          while (!failed.load(std::memory_order_acquire)) {
+            const size_t sample = next_query.fetch_add(
+              1, std::memory_order_relaxed);
+            if (sample >= query_count) break;
+            const size_t logical_row = query_count == inserted_count
+              ? sample : sample * inserted_count / query_count;
+            const uint32_t expected = checked_insert_id(
+              static_cast<u64>(first_inserted_id) + logical_row,
+              service.config().vector_id_namespace_size);
+            const auto results = service.search_raw(
+              insert_rows.dtype,
+              insert_rows.raw_row(expected % insert_rows.count), dim, recall_k);
+            if (std::find(results.begin(), results.end(), expected) !=
+                results.end()) {
+              hits.fetch_add(1, std::memory_order_relaxed);
+            } else {
+              std::lock_guard lock(error_mutex);
+              missed_ids.push_back(expected);
+            }
+          }
+        } catch (...) {
+          {
+            std::lock_guard lock(error_mutex);
+            if (error == nullptr) error = std::current_exception();
+          }
+          failed.store(true, std::memory_order_release);
+        }
+      });
+    }
+    for (auto& worker : workers) worker.join();
+    if (error != nullptr) std::rethrow_exception(error);
+    return nlohmann::json{
+      {"metric", "inserted_vector_self_hit_at_k"},
+      {"queries", query_count},
+      {"k", recall_k},
+      {"hits", hits.load(std::memory_order_relaxed)},
+      {"hit_rate", query_count == 0 ? 0.0 :
+        static_cast<double>(hits.load(std::memory_order_relaxed)) / query_count},
+      {"missed_insert_ids", std::move(missed_ids)},
+    };
+  };
+
+  run_recall_check(
+    "before_performance", "recall", true, args.groundtruth_file);
 
   auto run_query_phase_ops = [&](const std::string& label,
                                  size_t ops) -> FixedWorkPhaseStats {
@@ -940,8 +1119,18 @@ nlohmann::json run_benchmark(ComputeService& service, const Args& args) {
                               &completed_ops, nullptr);
     const auto phase_start = std::chrono::steady_clock::now();
     deadline = phase_start + std::chrono::seconds(seconds);
-    if (label.starts_with("measure-")) {
-      query_latency.emplace(args.client_threads, phase_start, seconds);
+    std::unique_ptr<GpuUtilizationTrace> utilization_trace;
+    try {
+      if (label.starts_with("measure-")) {
+        query_latency.emplace(args.client_threads, phase_start, seconds);
+        utilization_trace = make_gpu_utilization_trace_from_env(
+          service, phase_start, deadline);
+      }
+    } catch (...) {
+      failed.store(true, std::memory_order_release);
+      start_barrier.arrive_and_wait();
+      for (auto& worker : workers) worker.join();
+      throw;
     }
     start_barrier.arrive_and_wait();
     for (auto& worker : workers) worker.join();
@@ -949,6 +1138,7 @@ nlohmann::json run_benchmark(ComputeService& service, const Args& args) {
       0.0, std::chrono::duration<double>(
              std::chrono::steady_clock::now() - deadline).count());
     reporter.finish();
+    if (utilization_trace != nullptr) utilization_trace->finish();
     if (error != nullptr) std::rethrow_exception(error);
     if (label.starts_with("measure-")) {
       measure_windows = reporter.samples();
@@ -1032,8 +1222,15 @@ nlohmann::json run_benchmark(ComputeService& service, const Args& args) {
         vec<element_t> values = get_insert_vector(id);
         vec<ComputeService::InsertItem> items;
         items.push_back({id, std::move(values)});
+        const auto two_stage_insert_started = active_two_stage_sampler == nullptr
+          ? std::chrono::steady_clock::time_point{}
+          : std::chrono::steady_clock::now();
         const bool succeeded = service.insert(items) == 1;
         if (succeeded) {
+          if (active_two_stage_sampler != nullptr) {
+            active_two_stage_sampler->record_insert(
+              id, two_stage_insert_started, std::chrono::steady_clock::now());
+          }
           if (delete_inserted_ids) dynamic_ids.push(id);
           completed_inserts.fetch_add(1, std::memory_order_relaxed);
         }
@@ -1426,14 +1623,57 @@ nlohmann::json run_benchmark(ComputeService& service, const Args& args) {
                               &completed_reads, &completed_writes);
     const auto phase_start = std::chrono::steady_clock::now();
     deadline = phase_start + std::chrono::seconds(seconds);
-    if (label.starts_with("measure-")) {
-      query_latency.emplace(args.client_threads, phase_start, seconds);
+    std::unique_ptr<TwoStageSampler> two_stage_sampler;
+    try {
+      if (label.starts_with("measure-")) {
+        query_latency.emplace(args.client_threads, phase_start, seconds);
+        if (args.two_stage_recall_interval_seconds != 0) {
+          two_stage_sampler = std::make_unique<TwoStageSampler>(
+            service, completed_inserts, insert_rows.dtype, dim,
+            [&insert_rows](u32 id) {
+              return insert_rows.raw_row(id % insert_rows.count);
+            },
+            TwoStageSamplerOptions{
+              .recall_interval_seconds = args.two_stage_recall_interval_seconds,
+              .recall_queries = args.two_stage_recall_queries,
+              .recall_k = service.config().k,
+              .stage2_initial_delay_ms =
+                service.config().storage_owner_stage2_initial_delay_ms,
+              .maintenance_timeout_ms = args.maintenance_timeout_ms == 0
+                ? service.config().storage_owner_rpc_timeout_ms
+                : args.maintenance_timeout_ms,
+              .checkpoint_path = args.two_stage_samples_json,
+              .groundtruth_file = args.two_stage_groundtruth_file,
+              .groundtruth_insert_start_id = next_insert_id,
+            },
+            phase_start, deadline,
+            [&](std::exception_ptr sampler_error) {
+              std::lock_guard<std::mutex> lock(error_mutex);
+              if (error == nullptr) error = sampler_error;
+              failed.store(true, std::memory_order_release);
+            });
+          active_two_stage_sampler = two_stage_sampler.get();
+          two_stage_sampler->start();
+        }
+      }
+      if (pacer.has_value()) pacer->start(phase_start, deadline);
+      if (write_pacer.has_value()) write_pacer->start(phase_start, deadline);
+    } catch (...) {
+      active_two_stage_sampler = nullptr;
+      failed.store(true, std::memory_order_release);
+      start_barrier.arrive_and_wait();
+      for (auto& thread : threads) thread.join();
+      reporter.finish();
+      throw;
     }
-    if (pacer.has_value()) pacer->start(phase_start, deadline);
-    if (write_pacer.has_value()) write_pacer->start(phase_start, deadline);
     start_barrier.arrive_and_wait();
     for (auto& thread : threads) {
       thread.join();
+    }
+    active_two_stage_sampler = nullptr;
+    if (two_stage_sampler != nullptr) {
+      two_stage_sampler->finish();
+      two_stage_samples = two_stage_sampler->to_json();
     }
     const double drain_seconds = std::max(
       0.0, std::chrono::duration<double>(
@@ -1477,6 +1717,8 @@ nlohmann::json run_benchmark(ComputeService& service, const Args& args) {
     next_insert_id = static_cast<uint32_t>(default_start);
   }
   root["meta"]["effective_insert_start_id"] = next_insert_id;
+  root["meta"]["storage_owner_stage2_disabled"] =
+    service.config().storage_owner_stage2_disabled;
   root["meta"]["hotspot_id_count"] = args.hotspot_id_count;
   std::cerr << "[breakdown] effective insert start id=" << next_insert_id << std::endl;
   const bool use_time_mode = args.warmup_seconds > 0 || args.measure_seconds > 0;
@@ -1626,10 +1868,12 @@ nlohmann::json run_benchmark(ComputeService& service, const Args& args) {
     } else {
       (void)run_insert_phase_ops("warmup-insert", args.warmup_ops, next_insert_id);
       next_insert_id = checked_advance_insert_id(
-        checked_advance_insert_id(
-          next_insert_id, static_cast<u64>(args.warmup_ops),
-          service.config().vector_id_namespace_size),
-        1024, service.config().vector_id_namespace_size);
+        next_insert_id, static_cast<u64>(args.warmup_ops),
+        service.config().vector_id_namespace_size);
+      if (args.warmup_ops != 0) {
+        next_insert_id = checked_advance_insert_id(
+          next_insert_id, 1024, service.config().vector_id_namespace_size);
+      }
     }
   }
   if (!args.recall_only && (args.workload == "query" || args.workload == "both")) {
@@ -1649,9 +1893,11 @@ nlohmann::json run_benchmark(ComputeService& service, const Args& args) {
         service.config().vector_id_namespace_size);
     } else {
       warmup_mixed_stats = run_mixed_phase_ops("warmup-mixed", args.warmup_ops, next_insert_id);
-      next_insert_id = checked_advance_insert_id(
-        warmup_mixed_stats.next_insert_id, 1024,
-        service.config().vector_id_namespace_size);
+      next_insert_id = warmup_mixed_stats.next_insert_id;
+      if (args.warmup_ops != 0) {
+        next_insert_id = checked_advance_insert_id(
+          next_insert_id, 1024, service.config().vector_id_namespace_size);
+      }
     }
   }
   (void)drain_storage_maintenance("warmup");
@@ -1689,8 +1935,89 @@ nlohmann::json run_benchmark(ComputeService& service, const Args& args) {
       measure_client_drain_seconds += measured.drain_seconds;
     } else {
       const auto started = std::chrono::steady_clock::now();
-      measured_insert_operations = run_insert_phase_ops(
-        "measure-insert", args.measure_ops, next_insert_id);
+      if (args.stage1_recall_checkpoint_interval == 0) {
+        measured_insert_operations = run_insert_phase_ops(
+          "measure-insert", args.measure_ops, next_insert_id);
+        next_insert_id = checked_advance_insert_id(
+          next_insert_id, static_cast<u64>(measured_insert_operations),
+          service.config().vector_id_namespace_size);
+      } else {
+        root["stage1_recall_checkpoints"] = nlohmann::json::array();
+        while (measured_insert_operations < args.measure_ops) {
+          const size_t remaining = args.measure_ops - measured_insert_operations;
+          const size_t chunk = std::min(
+            args.stage1_recall_checkpoint_interval, remaining);
+          const size_t completed = run_insert_phase_ops(
+            "measure-insert", chunk, next_insert_id);
+          if (completed != chunk) {
+            throw std::runtime_error("Stage1 checkpoint insert phase is incomplete");
+          }
+          next_insert_id = checked_advance_insert_id(
+            next_insert_id, static_cast<u64>(completed),
+            service.config().vector_id_namespace_size);
+          measured_insert_operations += completed;
+          const size_t checkpoint_index =
+            measured_insert_operations / args.stage1_recall_checkpoint_interval - 1;
+          const auto checkpoint_groundtruth =
+            std::filesystem::path(args.stage1_groundtruth_dir) /
+            ("sample_" + std::to_string(checkpoint_index) + ".bin");
+          run_recall_check(
+            "stage1_only_checkpoint", "stage1_checkpoint", false,
+            checkpoint_groundtruth);
+          auto& checkpoint = root["stage1_checkpoint"];
+          checkpoint["inserted_count"] = measured_insert_operations;
+          checkpoint["self_hit"] = run_stage1_self_recall(
+            measured_insert_operations, args.insert_start_id);
+          checkpoint["stage2_start_paused"] =
+            service.config().storage_owner_stage2_start_paused;
+          checkpoint["stage2_disabled"] =
+            service.config().storage_owner_stage2_disabled;
+          checkpoint["stage1_only_window_valid"] = true;
+          root["stage1_recall_checkpoints"].push_back(checkpoint);
+          std::cerr << "[breakdown][self-hit] inserted_count="
+                    << measured_insert_operations << " hit@"
+                    << checkpoint["self_hit"]["k"].get<uint32_t>() << "="
+                    << checkpoint["self_hit"]["hit_rate"].get<double>()
+                    << " queries=" << checkpoint["self_hit"]["queries"]
+                    << std::endl;
+          const nlohmann::json checkpoint_report = {
+            {"stage1_recall_checkpoints", root["stage1_recall_checkpoints"]},
+            {"meta", {
+              {"effective_insert_start_id", args.insert_start_id},
+              {"storage_owner_stage2_disabled",
+                service.config().storage_owner_stage2_disabled},
+            }},
+          };
+          const std::filesystem::path checkpoint_path =
+            args.stage1_checkpoint_json;
+          std::filesystem::path temporary = checkpoint_path;
+          temporary += ".tmp";
+          {
+            std::ofstream output(temporary);
+            output << checkpoint_report.dump(2) << '\n';
+            if (!output) {
+              throw std::runtime_error("failed to write Stage1 checkpoint report");
+            }
+          }
+          std::filesystem::rename(temporary, checkpoint_path);
+        }
+        root["stage1_only_recall"] = root["stage1_recall_checkpoints"].back();
+        root["stage1_only_recall"]["insert_and_recall_seconds"] =
+          std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - started).count();
+        root["stage1_only_recall"]["stage1_publication_scope"] =
+          "each checkpoint measured after its complete acknowledged insert prefix";
+        if (!args.stage2_resume_notice_file.empty()) {
+          const std::filesystem::path notice_path = args.stage2_resume_notice_file;
+          std::filesystem::path temporary = notice_path;
+          temporary += ".tmp";
+          {
+            std::ofstream notice(temporary);
+            notice << "stage1 recall checkpoints completed\n";
+          }
+          std::filesystem::rename(temporary, notice_path);
+        }
+      }
       measure_write_wall_seconds = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - started).count();
       measure_total_wall_seconds += measure_write_wall_seconds;
@@ -1742,11 +2069,12 @@ nlohmann::json run_benchmark(ComputeService& service, const Args& args) {
       // periodic control-page telemetry publication. For short fixed-work
       // runs this used to produce a fully drained run with zero Stage2 and
       // locality deltas. Poll only the diagnostic snapshot (not the measured
-      // workload/drain interval) until it accounts for the measured writes or
-      // one publication period has elapsed.
+      // workload/drain interval) until it accounts for the measured inserts or
+      // one publication period has elapsed. Deletes use cleanup_processed and
+      // must not be included in the finalized_live + stale expectation.
       const uint64_t expected_stage2_completions =
         static_cast<uint64_t>(measured_insert_operations) +
-        static_cast<uint64_t>(measure_mixed_stats.completed_writes);
+        static_cast<uint64_t>(measure_mixed_stats.completed_inserts);
       const auto observed_stage2_completions = [&]() {
         uint64_t completed = 0;
         const size_t shards = std::min(
@@ -2218,8 +2546,18 @@ nlohmann::json run_benchmark(ComputeService& service, const Args& args) {
     {"single_pass_no_reuse", args.performance_query_mode == "single_pass"},
     {"direct_remote_read_baseline", true},
   };
+  if (!two_stage_samples.is_null()) {
+    root["two_stage_update"] = std::move(two_stage_samples);
+  }
   if (!args.recall_only) {
-    run_recall_check("after_performance", "static_gt_post_recall", false);
+    run_recall_check(
+      "after_performance", "static_gt_post_recall", false,
+      args.groundtruth_file);
+    if (args.stage1_recall_before_drain) {
+      const char* key = service.config().storage_owner_stage2_disabled
+        ? "stage1_only_post_recall" : "stage2_finalized_recall";
+      root[key] = root["static_gt_post_recall"];
+    }
   }
 
   auto unreadable_logs_json = [](const MaintenanceLogSummary& summary) {

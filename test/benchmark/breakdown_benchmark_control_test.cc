@@ -488,6 +488,38 @@ void test_single_reader_args(const std::string& config_path) {
   assert(parse_rejected(std::move(rejected)));
 }
 
+void test_two_stage_sampling_args(const std::string& config_path) {
+  const auto values = std::vector<std::string>{
+    "benchmark", "--service-config", config_path,
+    "--workload", "mixed", "--warmup-seconds", "1", "--measure-seconds", "20",
+    "--client-threads", "8", "--read-ratio", "0.5",
+    "--mixed-mode", "fixed_threads",
+    "--performance-query-file", "queries.u8bin",
+    "--insert-file", "inserts.u8bin",
+    "--write-insert-ratio", "1", "--write-upsert-ratio", "0",
+    "--write-delete-ratio", "0", "--two-stage-recall-interval-seconds", "5",
+    "--two-stage-recall-queries", "100",
+    "--two-stage-samples-json", "samples.json", "--report-json", "report.json",
+    "--groundtruth-file", "dynamic.bin", "--recall-query-file", "recall.u8bin",
+    "--stage1-recall-before-drain", "--stage2-resume-notice-file", "resume.done",
+  };
+  const auto args = parse(values);
+  assert(args.two_stage_recall_interval_seconds == 5);
+  assert(args.two_stage_recall_queries == 100);
+  assert(args.two_stage_samples_json == "samples.json");
+  assert(args.stage1_recall_before_drain);
+
+  auto rejected = values;
+  rejected.insert(rejected.end(), {"--write-delete-ratio", "0.5"});
+  assert(parse_rejected(std::move(rejected)));
+  rejected = values;
+  rejected.insert(rejected.end(), {"--two-stage-recall-queries", "0"});
+  assert(parse_rejected(std::move(rejected)));
+  rejected = values;
+  rejected.insert(rejected.end(), {"--two-stage-recall-interval-seconds", "0"});
+  assert(parse_rejected(std::move(rejected)));
+}
+
 void test_dynamic_id_pool() {
   const auto path = std::filesystem::temp_directory_path() /
     "duetann_breakdown_dynamic_id_pool_test.bin";
@@ -537,6 +569,7 @@ int main() {
   test_query_latency_windows();
   test_dynamic_delete_args(config_path.string());
   test_single_reader_args(config_path.string());
+  test_two_stage_sampling_args(config_path.string());
   test_dynamic_id_pool();
   std::filesystem::remove(config_path);
   return 0;

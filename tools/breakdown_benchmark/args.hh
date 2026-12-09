@@ -51,6 +51,16 @@ struct Args {
   size_t single_reader_write_cycles_per_query{2};
   size_t maintenance_timeout_ms{0};
   bool skip_maintenance_drain{false};
+  bool stage1_recall_before_drain{false};
+  size_t stage1_recall_checkpoint_interval{0};
+  size_t stage1_self_recall_queries{0};
+  std::string stage1_groundtruth_dir;
+  std::string stage1_checkpoint_json;
+  std::string stage2_resume_notice_file;
+  size_t two_stage_recall_interval_seconds{0};
+  size_t two_stage_recall_queries{100};
+  std::string two_stage_samples_json;
+  std::string two_stage_groundtruth_file;
 };
 
 ConfigMap read_config(const std::string& path);

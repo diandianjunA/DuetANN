@@ -75,7 +75,7 @@ DUETANN_GRAPH_EXTENT_HD AdaptationResult adapt_level(
     return {observed_level, Adaptation::promoted};
   }
   if (static_cast<std::uint32_t>(observed_level) + 2u <= cached_level) {
-    return {static_cast<std::uint8_t>(observed_level + 1u),
+    return {static_cast<std::uint8_t>(cached_level - 1u),
             Adaptation::demoted};
   }
   return {cached_level, Adaptation::none};

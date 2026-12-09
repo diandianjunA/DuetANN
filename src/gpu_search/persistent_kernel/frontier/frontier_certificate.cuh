@@ -104,7 +104,7 @@ __device__ __forceinline__ void extend_fused_stable_candidate_tree(
   __syncthreads();
 }
 
-// Compatibility/full-materialization entry point.  ASFE uses the incremental
+// Compatibility/full-materialization entry point.  decoupled search progression uses the incremental
 // certificate path below; callers outside that path retain the original
 // complete-tree behavior.
 __device__ __noinline__ void prepare_fused_stable_candidate_tree(
@@ -188,7 +188,7 @@ __device__ __forceinline__ void finalize_fused_stable_candidate_runs(
   __syncthreads();
 }
 
-// Unsplit compatibility path used outside the ASFE phase pipeline.
+// Unsplit compatibility path used outside the decoupled search progression phase pipeline.
 __device__ __noinline__ void materialize_fused_stable_candidate_runs(
   u64* beam_handles, u32* beam_ids, f32* beam_distances, u8* beam_expanded,
   u32& beam_count, u32 beam_capacity, u32 origin_count,
